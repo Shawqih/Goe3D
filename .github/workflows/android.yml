@@ -125,11 +125,15 @@ jobs:
 
       - name: Ensure Capacitor CLI & Android platform
         run: |
+          PKGS=""
           if [ ! -d node_modules/@capacitor/android ] || [ ! -d node_modules/@capacitor/cli ]; then
-            npm install --no-save --legacy-peer-deps \
-              "@capacitor/core@${CAPACITOR_VERSION}" \
-              "@capacitor/cli@${CAPACITOR_VERSION}" \
-              "@capacitor/android@${CAPACITOR_VERSION}"
+            PKGS="$PKGS @capacitor/core@${CAPACITOR_VERSION} @capacitor/cli@${CAPACITOR_VERSION} @capacitor/android@${CAPACITOR_VERSION}"
+          fi
+          if [ ! -d node_modules/sharp ]; then
+            PKGS="$PKGS sharp"
+          fi
+          if [ -n "$PKGS" ]; then
+            npm install --no-save --legacy-peer-deps $PKGS
           fi
 
           if [ ! -d android ]; then
@@ -166,7 +170,6 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           node scripts/configure-android.mjs
-          npm install --no-save --legacy-peer-deps sharp
           node scripts/generate-android-icons.mjs
           npx cap copy android
           chmod +x android/gradlew

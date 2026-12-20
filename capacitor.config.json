@@ -2,7 +2,6 @@
   "appId": "org.geosurvey.engine",
   "appName": "GeoSurvey",
   "webDir": "dist",
-  "bundledWebRuntime": false,
   "backgroundColor": "#090C10",
   "server": {
     "androidScheme": "https",
