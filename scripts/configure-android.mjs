@@ -62,6 +62,16 @@ if (fs.existsSync(manifestPath)) {
   ensureAppAttr('android:hardwareAccelerated', 'true');
   ensureAppAttr('android:usesCleartextTraffic', 'true');
   ensureAppAttr('android:largeHeap', 'true');
+  ensureAppAttr('android:icon', '@mipmap/ic_launcher');
+  ensureAppAttr('android:roundIcon', '@mipmap/ic_launcher_round');
+
+  // Ensure default notification icon and accent color metadata inside <application>
+  if (!manifest.includes('ic_stat_geosurvey')) {
+    manifest = manifest.replace(
+      '</application>',
+      `        <meta-data\n            android:name="com.google.firebase.messaging.default_notification_icon"\n            android:resource="@drawable/ic_stat_geosurvey" />\n        <meta-data\n            android:name="com.google.firebase.messaging.default_notification_color"\n            android:resource="@color/colorAccent" />\n    </application>`
+    );
+  }
 
   // Ensure MainActivity handles orientation/screen changes without reloading CesiumJS WebGL context
   if (manifest.includes('android:name=".MainActivity"') && !manifest.includes('android:windowSoftInputMode')) {
@@ -72,8 +82,23 @@ if (fs.existsSync(manifestPath)) {
   }
 
   fs.writeFileSync(manifestPath, manifest, 'utf8');
-  console.log('Updated AndroidManifest.xml (RTL, WebGL ES 2+, permissions, largeHeap)');
+  console.log('Updated AndroidManifest.xml (RTL, WebGL ES 2+, icons, permissions, largeHeap)');
 }
+
+// 2b. Set dark brand theme colors for Android status bar, navigation bar & notification accent
+const colorsDir = path.join(androidRoot, 'app', 'src', 'main', 'res', 'values');
+fs.mkdirSync(colorsDir, { recursive: true });
+fs.writeFileSync(
+  path.join(colorsDir, 'colors.xml'),
+  `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#0B0F15</color>
+    <color name="colorPrimaryDark">#090C10</color>
+    <color name="colorAccent">#06B6D4</color>
+</resources>
+`,
+  'utf8'
+);
 
 // 3. Configure android/app/build.gradle (versioning + environment-driven release signing)
 const appGradlePath = path.join(androidRoot, 'app', 'build.gradle');

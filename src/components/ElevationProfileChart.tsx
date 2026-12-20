@@ -44,9 +44,9 @@ export function ElevationProfileChart({
   const hovered = hoverIdx !== null ? profile.samples[hoverIdx] : null;
 
   return (
-    <div className="pointer-events-auto border border-slate-700/80 bg-[#0D1219]/95 backdrop-blur-md p-3 shadow-2xl">
-      <div className="flex items-center justify-between gap-4 border-b border-slate-800 pb-2 mb-2">
-        <div className="flex flex-wrap items-center gap-4 text-xs">
+    <div className="pointer-events-auto border border-slate-700/80 bg-[#0D1219]/95 backdrop-blur-md p-2.5 sm:p-3 shadow-2xl rounded-lg sm:rounded-none">
+      <div className="flex items-start sm:items-center justify-between gap-2 sm:gap-4 border-b border-slate-800 pb-2 mb-2">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] sm:text-xs min-w-0">
           <span className="font-semibold text-slate-100">{t.profileTitle}</span>
           <span className="font-mono tabular-nums text-slate-400">
             {t.profileLength}: <strong className="text-slate-200 ltr-nums">{(profile.totalDistanceMeters / 1000).toFixed(2)} km</strong>
@@ -54,14 +54,14 @@ export function ElevationProfileChart({
           <span className="font-mono tabular-nums text-slate-400">
             {t.profileMinMax}: <strong className="text-cyan-400 ltr-nums">{profile.minElevation}m</strong> / <strong className="text-amber-400 ltr-nums">{profile.maxElevation}m</strong>
           </span>
-          <span className="font-mono tabular-nums text-slate-400 ltr-nums">
+          <span className="font-mono tabular-nums text-slate-400 ltr-nums hidden sm:inline">
             +{profile.ascentMeters}m / -{profile.descentMeters}m
           </span>
         </div>
         <button
           type="button"
           onClick={onClose}
-          className="p-1 text-slate-400 hover:text-white transition-colors"
+          className="p-1 text-slate-400 hover:text-white transition-colors shrink-0"
         >
           <X className="w-4 h-4" />
         </button>
@@ -70,7 +70,7 @@ export function ElevationProfileChart({
       <div className="relative w-full" dir="ltr">
         <svg
           viewBox={`0 0 ${width} ${height}`}
-          className="w-full h-32 select-none"
+          className="w-full h-24 sm:h-32 select-none touch-none"
           onMouseLeave={() => {
             setHoverIdx(null);
             onHoverPoint(null);
@@ -82,6 +82,20 @@ export function ElevationProfileChart({
             const idx = Math.round(frac * (profile.samples.length - 1));
             setHoverIdx(idx);
             onHoverPoint(profile.samples[idx] || null);
+          }}
+          onTouchMove={(e) => {
+            const touch = e.touches[0];
+            if (!touch) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const relX = ((touch.clientX - rect.left) / rect.width) * width;
+            const frac = Math.max(0, Math.min(1, (relX - padL) / (width - padL - padR)));
+            const idx = Math.round(frac * (profile.samples.length - 1));
+            setHoverIdx(idx);
+            onHoverPoint(profile.samples[idx] || null);
+          }}
+          onTouchEnd={() => {
+            setHoverIdx(null);
+            onHoverPoint(null);
           }}
         >
           <defs>

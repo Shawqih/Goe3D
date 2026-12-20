@@ -9,14 +9,21 @@ import {
   type Viewer,
 } from 'cesium';
 import {
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Compass,
+  HardDrive,
   Home,
   Languages,
+  Layers,
   Minus,
+  Mountain,
   Plus,
+  Ruler,
   Search,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import { CesiumViewport } from './components/CesiumViewport.tsx';
@@ -89,7 +96,33 @@ export default function App() {
     }
   }, [locale]);
 
-  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [isMobile, setIsMobile] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.matchMedia('(max-width: 767px)').matches;
+  });
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 767px)');
+    const onChange = (e: MediaQueryListEvent) => {
+      setIsMobile(e.matches);
+      if (!e.matches) {
+        setMobileSearchOpen(false);
+        setMobileControlsOpen(false);
+      }
+    };
+    setIsMobile(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    return !window.matchMedia('(max-width: 767px)').matches;
+  });
+  const [sheetExpanded, setSheetExpanded] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
+  const [telemetryExpanded, setTelemetryExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('layers');
   const [projectionMode, setProjectionMode] = useState<ProjectionMode>('3D');
 
@@ -485,34 +518,241 @@ export default function App() {
   };
 
   const openWorkspaceTab = (tab: WorkspaceTab) => {
+    if (isMobile && drawerOpen && activeTab === tab) {
+      setDrawerOpen(false);
+      return;
+    }
     setActiveTab(tab);
     setDrawerOpen(true);
   };
 
+  const tabItems: Array<{ id: WorkspaceTab; label: string; navLabel: string; icon: typeof Layers }> = [
+    { id: 'layers', label: t.tabLayers, navLabel: t.navProviders, icon: Layers },
+    { id: 'survey', label: t.tabSurvey, navLabel: t.navSurvey, icon: Ruler },
+    { id: 'pipeline', label: t.tabPipeline, navLabel: t.navPipeline, icon: Mountain },
+    { id: 'local', label: t.tabLocal, navLabel: t.navLocal, icon: HardDrive },
+  ];
+
+  const activeTabMeta = tabItems.find((item) => item.id === activeTab) || tabItems[0];
+
+  const collapseIfMobile = () => {
+    if (isMobile) setDrawerOpen(false);
+  };
+
+  const renderActiveDrawerContent = () => (
+    <>
+      {activeTab === 'layers' && (
+        <DrawerProviders
+          t={t}
+          imageryList={imageryList}
+          activeImageryId={activeImageryId}
+          onSelectImagery={(id) => {
+            setActiveImageryId(id);
+            collapseIfMobile();
+          }}
+          onAddImagery={(cfg) => {
+            setImageryList((prev) => [...prev, cfg]);
+            setActiveImageryId(cfg.id);
+          }}
+          terrainList={terrainList}
+          activeTerrainId={activeTerrainId}
+          onSelectTerrain={(id) => {
+            setActiveTerrainId(id);
+            collapseIfMobile();
+          }}
+          onAddTerrain={(cfg) => {
+            setTerrainList((prev) => [...prev, cfg]);
+            setActiveTerrainId(cfg.id);
+          }}
+          onFlyToBounds={(bounds) => {
+            flyToBounds(bounds);
+            collapseIfMobile();
+          }}
+          osmLoading={osmLoading}
+          osmBuildingCount={osmBuildingCount}
+          osmVisible={osmVisible}
+          onLoadOsmBuildings={handleLoadOsmBuildings}
+          onToggleOsmBuildings={handleToggleOsmBuildings}
+          onClearOsmBuildings={handleClearOsmBuildings}
+          onFlyToPreset={(lon, lat, h, pitch) => {
+            flyToCoordinates(lon, lat, h, pitch);
+            collapseIfMobile();
+          }}
+          vectorLayers={vectorLayers}
+          onToggleVectorLayer={(id) => {
+            const overlay = geotiffOverlaysRef.current.get(id);
+            if (overlay) {
+              overlay.layer.show = !overlay.layer.show;
+              setVectorLayers((prev) =>
+                prev.map((l) => (l.id === id ? { ...l, visible: overlay.layer.show } : l))
+              );
+              return;
+            }
+            const ds = vectorSourcesRef.current.get(id);
+            if (!ds) return;
+            ds.show = !ds.show;
+            setVectorLayers((prev) =>
+              prev.map((l) => (l.id === id ? { ...l, visible: ds.show } : l))
+            );
+          }}
+          onFlyToVectorLayer={(id) => {
+            const overlay = geotiffOverlaysRef.current.get(id);
+            if (overlay) {
+              flyToBounds(overlay.bounds);
+              collapseIfMobile();
+              return;
+            }
+            const ds = vectorSourcesRef.current.get(id);
+            if (ds && viewerRef.current) {
+              viewerRef.current.flyTo(ds);
+              collapseIfMobile();
+            }
+          }}
+          onRemoveVectorLayer={(id) => {
+            const overlay = geotiffOverlaysRef.current.get(id);
+            if (overlay && viewerRef.current) {
+              viewerRef.current.imageryLayers.remove(overlay.layer, true);
+              geotiffOverlaysRef.current.delete(id);
+              setVectorLayers((prev) => prev.filter((l) => l.id !== id));
+              return;
+            }
+            const ds = vectorSourcesRef.current.get(id);
+            if (ds && viewerRef.current) viewerRef.current.dataSources.remove(ds, true);
+            vectorSourcesRef.current.delete(id);
+            setVectorLayers((prev) => prev.filter((l) => l.id !== id));
+          }}
+          tiles3dLayers={tiles3dLayers}
+          onToggle3DTilesLayer={(id) => {
+            const item = tiles3dSourcesRef.current.get(id);
+            if (!item || !viewerRef.current) return;
+            let visible = true;
+            if (item.kind === 'tileset') {
+              item.tileset.show = !item.tileset.show;
+              visible = item.tileset.show;
+            } else {
+              const ent = viewerRef.current.entities.getById(item.entityId);
+              if (ent) {
+                ent.show = !ent.show;
+                visible = ent.show;
+              }
+            }
+            setTiles3dLayers((prev) =>
+              prev.map((l) => (l.id === id ? { ...l, visible } : l))
+            );
+          }}
+          onFlyTo3DTilesLayer={(id) => {
+            const item = tiles3dSourcesRef.current.get(id);
+            if (!item || !viewerRef.current) return;
+            if (item.kind === 'tileset') viewerRef.current.flyTo(item.tileset);
+            else {
+              const ent = viewerRef.current.entities.getById(item.entityId);
+              if (ent) viewerRef.current.flyTo(ent);
+            }
+            collapseIfMobile();
+          }}
+          onRemove3DTilesLayer={(id) => {
+            const item = tiles3dSourcesRef.current.get(id);
+            if (item && viewerRef.current) {
+              if (item.kind === 'tileset') viewerRef.current.scene.primitives.remove(item.tileset);
+              else viewerRef.current.entities.removeById(item.entityId);
+            }
+            tiles3dSourcesRef.current.delete(id);
+            setTiles3dLayers((prev) => prev.filter((l) => l.id !== id));
+          }}
+        />
+      )}
+
+      {activeTab === 'survey' && (
+        <DrawerSurvey
+          t={t}
+          surveyTool={surveyTool}
+          onSelectTool={(toolMode) => {
+            setSurveyTool(toolMode);
+            setProbeResult(null);
+            setMeasurementResult(null);
+            setProfileResult(null);
+            if (toolMode !== 'none') collapseIfMobile();
+          }}
+          onClearSurvey={() => {
+            setClearSurveySignal((s) => s + 1);
+            setProbeResult(null);
+            setMeasurementResult(null);
+            setProfileResult(null);
+            setHoveredProfilePoint(null);
+          }}
+          probeResult={probeResult}
+          measurementResult={measurementResult}
+          shadowsEnabled={shadowsEnabled}
+          onToggleShadows={() => setShadowsEnabled((s) => !s)}
+          sunHourUtc={sunHourUtc}
+          onChangeSunHour={setSunHourUtc}
+          terrainExaggeration={terrainExaggeration}
+          onChangeExaggeration={setTerrainExaggeration}
+        />
+      )}
+
+      {activeTab === 'pipeline' && (
+        <DrawerPipeline
+          t={t}
+          compiledTerrains={compiledTerrains}
+          activeTerrainId={activeTerrainId}
+          gdalAvailable={gdalAvailable}
+          onCompiled={async (ds) => {
+            await refreshServerDatasets();
+            setActiveTerrainId(ds.id);
+            flyToBounds(ds.bounds);
+            collapseIfMobile();
+          }}
+          onActivateTerrain={(id, bounds) => {
+            setActiveTerrainId(id);
+            if (bounds) flyToBounds(bounds);
+            collapseIfMobile();
+          }}
+          onDeleteTerrain={handleDeleteTerrain}
+        />
+      )}
+
+      {activeTab === 'local' && (
+        <DrawerLocalStore
+          t={t}
+          datasets={localDatasets}
+          onUploaded={async (rec) => {
+            await refreshServerDatasets();
+            await handleMountLocalDataset(rec);
+            collapseIfMobile();
+          }}
+          onLoadDataset={async (rec) => {
+            await handleMountLocalDataset(rec);
+            collapseIfMobile();
+          }}
+          onDeleteDataset={handleDeleteLocalDataset}
+        />
+      )}
+    </>
+  );
+
   return (
-    <div className="flex flex-col w-screen h-screen bg-[#090C10] text-slate-100 overflow-hidden">
-      {/* Top Bar Contract: Brand wordmark — 4 concise single-line nav links — 1 primary CTA */}
-      <header className="h-12 shrink-0 flex items-center justify-between gap-8 px-5 border-b border-slate-800 bg-[#0B0F15] z-30">
+    <div className="flex flex-col w-screen h-[100dvh] bg-[#090C10] text-slate-100 overflow-hidden pt-safe">
+      {/* Top Bar: Official Logo + Brand — Desktop Nav Links — Primary CTA / Mobile Language Switch */}
+      <header className="h-12 shrink-0 flex items-center justify-between gap-3 md:gap-8 px-3 md:px-5 border-b border-slate-800 bg-[#0B0F15] z-30">
         <a
           href="#top"
           onClick={(e) => {
             e.preventDefault();
             handleHome();
           }}
-          className="text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+          className="flex items-center gap-2 text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0"
         >
-          GeoSurvey
+          <img
+            src="/favicon.png"
+            alt="GeoSurvey"
+            className="w-6 h-6 rounded-md object-cover border border-cyan-500/35 shrink-0"
+          />
+          <span>GeoSurvey</span>
         </a>
 
         <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
-          {(
-            [
-              { id: 'layers', label: t.navProviders },
-              { id: 'survey', label: t.navSurvey },
-              { id: 'pipeline', label: t.navPipeline },
-              { id: 'local', label: t.navLocal },
-            ] as Array<{ id: WorkspaceTab; label: string }>
-          ).map((nav) => {
+          {tabItems.map((nav) => {
             const active = drawerOpen && activeTab === nav.id;
             return (
               <button
@@ -525,37 +765,41 @@ export default function App() {
                     : 'border-transparent text-slate-400 hover:text-slate-100'
                 }`}
               >
-                {nav.label}
+                {nav.navLabel}
               </button>
             );
           })}
         </nav>
 
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
+          {/* Mobile Language Toggle in Header to keep floating map clean */}
+          <button
+            type="button"
+            onClick={() => setLocale((prev) => (prev === 'ar' ? 'en' : 'ar'))}
+            className="md:hidden flex items-center gap-1 border border-slate-700/80 bg-[#0D1219] px-2.5 py-1.5 rounded text-xs font-medium text-slate-200 active:bg-slate-800"
+            title="Switch Language / تبديل اللغة"
+          >
+            <Languages className="w-3.5 h-3.5 text-cyan-400" />
+            <span>{locale === 'ar' ? 'EN' : 'عربي'}</span>
+          </button>
+
           <button
             type="button"
             onClick={() => openWorkspaceTab('local')}
-            className="bg-cyan-600 hover:bg-cyan-500 px-4 py-1.5 text-xs font-medium text-white transition-colors whitespace-nowrap shrink-0"
+            className="hidden sm:inline-flex bg-cyan-600 hover:bg-cyan-500 px-3.5 md:px-4 py-1.5 text-xs font-medium text-white transition-colors whitespace-nowrap shrink-0"
           >
             {t.importDatasetCta}
           </button>
         </div>
       </header>
 
-      {/* Main Split Workspace */}
-      <div className="relative flex-1 flex min-h-0">
-        {/* Collapsible Precision Drawer */}
-        {drawerOpen && (
-          <aside className="w-[360px] shrink-0 h-full border-e border-slate-800 bg-[#11161E] flex flex-col z-20">
+      {/* Main Workspace */}
+      <div className="relative flex-1 flex min-h-0 overflow-hidden">
+        {/* Desktop Precision Side Drawer */}
+        {drawerOpen && !isMobile && (
+          <aside className="hidden md:flex w-[360px] shrink-0 h-full border-e border-slate-800 bg-[#11161E] flex-col z-20">
             <div className="grid grid-cols-4 border-b border-slate-800 bg-[#0D1219] shrink-0">
-              {(
-                [
-                  { id: 'layers', label: t.tabLayers },
-                  { id: 'survey', label: t.tabSurvey },
-                  { id: 'pipeline', label: t.tabPipeline },
-                  { id: 'local', label: t.tabLocal },
-                ] as Array<{ id: WorkspaceTab; label: string }>
-              ).map((tab) => (
+              {tabItems.map((tab) => (
                 <button
                   key={tab.id}
                   type="button"
@@ -572,169 +816,7 @@ export default function App() {
             </div>
 
             <div className="flex-1 overflow-y-auto geosurvey-scroll p-4">
-              {activeTab === 'layers' && (
-                <DrawerProviders
-                  t={t}
-                  imageryList={imageryList}
-                  activeImageryId={activeImageryId}
-                  onSelectImagery={setActiveImageryId}
-                  onAddImagery={(cfg) => {
-                    setImageryList((prev) => [...prev, cfg]);
-                    setActiveImageryId(cfg.id);
-                  }}
-                  terrainList={terrainList}
-                  activeTerrainId={activeTerrainId}
-                  onSelectTerrain={setActiveTerrainId}
-                  onAddTerrain={(cfg) => {
-                    setTerrainList((prev) => [...prev, cfg]);
-                    setActiveTerrainId(cfg.id);
-                  }}
-                  onFlyToBounds={flyToBounds}
-                  osmLoading={osmLoading}
-                  osmBuildingCount={osmBuildingCount}
-                  osmVisible={osmVisible}
-                  onLoadOsmBuildings={handleLoadOsmBuildings}
-                  onToggleOsmBuildings={handleToggleOsmBuildings}
-                  onClearOsmBuildings={handleClearOsmBuildings}
-                  onFlyToPreset={flyToCoordinates}
-                  vectorLayers={vectorLayers}
-                  onToggleVectorLayer={(id) => {
-                    const overlay = geotiffOverlaysRef.current.get(id);
-                    if (overlay) {
-                      overlay.layer.show = !overlay.layer.show;
-                      setVectorLayers((prev) =>
-                        prev.map((l) => (l.id === id ? { ...l, visible: overlay.layer.show } : l))
-                      );
-                      return;
-                    }
-                    const ds = vectorSourcesRef.current.get(id);
-                    if (!ds) return;
-                    ds.show = !ds.show;
-                    setVectorLayers((prev) =>
-                      prev.map((l) => (l.id === id ? { ...l, visible: ds.show } : l))
-                    );
-                  }}
-                  onFlyToVectorLayer={(id) => {
-                    const overlay = geotiffOverlaysRef.current.get(id);
-                    if (overlay) {
-                      flyToBounds(overlay.bounds);
-                      return;
-                    }
-                    const ds = vectorSourcesRef.current.get(id);
-                    if (ds && viewerRef.current) viewerRef.current.flyTo(ds);
-                  }}
-                  onRemoveVectorLayer={(id) => {
-                    const overlay = geotiffOverlaysRef.current.get(id);
-                    if (overlay && viewerRef.current) {
-                      viewerRef.current.imageryLayers.remove(overlay.layer, true);
-                      geotiffOverlaysRef.current.delete(id);
-                      setVectorLayers((prev) => prev.filter((l) => l.id !== id));
-                      return;
-                    }
-                    const ds = vectorSourcesRef.current.get(id);
-                    if (ds && viewerRef.current) viewerRef.current.dataSources.remove(ds, true);
-                    vectorSourcesRef.current.delete(id);
-                    setVectorLayers((prev) => prev.filter((l) => l.id !== id));
-                  }}
-                  tiles3dLayers={tiles3dLayers}
-                  onToggle3DTilesLayer={(id) => {
-                    const item = tiles3dSourcesRef.current.get(id);
-                    if (!item || !viewerRef.current) return;
-                    let visible = true;
-                    if (item.kind === 'tileset') {
-                      item.tileset.show = !item.tileset.show;
-                      visible = item.tileset.show;
-                    } else {
-                      const ent = viewerRef.current.entities.getById(item.entityId);
-                      if (ent) {
-                        ent.show = !ent.show;
-                        visible = ent.show;
-                      }
-                    }
-                    setTiles3dLayers((prev) =>
-                      prev.map((l) => (l.id === id ? { ...l, visible } : l))
-                    );
-                  }}
-                  onFlyTo3DTilesLayer={(id) => {
-                    const item = tiles3dSourcesRef.current.get(id);
-                    if (!item || !viewerRef.current) return;
-                    if (item.kind === 'tileset') viewerRef.current.flyTo(item.tileset);
-                    else {
-                      const ent = viewerRef.current.entities.getById(item.entityId);
-                      if (ent) viewerRef.current.flyTo(ent);
-                    }
-                  }}
-                  onRemove3DTilesLayer={(id) => {
-                    const item = tiles3dSourcesRef.current.get(id);
-                    if (item && viewerRef.current) {
-                      if (item.kind === 'tileset') viewerRef.current.scene.primitives.remove(item.tileset);
-                      else viewerRef.current.entities.removeById(item.entityId);
-                    }
-                    tiles3dSourcesRef.current.delete(id);
-                    setTiles3dLayers((prev) => prev.filter((l) => l.id !== id));
-                  }}
-                />
-              )}
-
-              {activeTab === 'survey' && (
-                <DrawerSurvey
-                  t={t}
-                  surveyTool={surveyTool}
-                  onSelectTool={(toolMode) => {
-                    setSurveyTool(toolMode);
-                    setProbeResult(null);
-                    setMeasurementResult(null);
-                    setProfileResult(null);
-                  }}
-                  onClearSurvey={() => {
-                    setClearSurveySignal((s) => s + 1);
-                    setProbeResult(null);
-                    setMeasurementResult(null);
-                    setProfileResult(null);
-                    setHoveredProfilePoint(null);
-                  }}
-                  probeResult={probeResult}
-                  measurementResult={measurementResult}
-                  shadowsEnabled={shadowsEnabled}
-                  onToggleShadows={() => setShadowsEnabled((s) => !s)}
-                  sunHourUtc={sunHourUtc}
-                  onChangeSunHour={setSunHourUtc}
-                  terrainExaggeration={terrainExaggeration}
-                  onChangeExaggeration={setTerrainExaggeration}
-                />
-              )}
-
-              {activeTab === 'pipeline' && (
-                <DrawerPipeline
-                  t={t}
-                  compiledTerrains={compiledTerrains}
-                  activeTerrainId={activeTerrainId}
-                  gdalAvailable={gdalAvailable}
-                  onCompiled={async (ds) => {
-                    await refreshServerDatasets();
-                    setActiveTerrainId(ds.id);
-                    flyToBounds(ds.bounds);
-                  }}
-                  onActivateTerrain={(id, bounds) => {
-                    setActiveTerrainId(id);
-                    if (bounds) flyToBounds(bounds);
-                  }}
-                  onDeleteTerrain={handleDeleteTerrain}
-                />
-              )}
-
-              {activeTab === 'local' && (
-                <DrawerLocalStore
-                  t={t}
-                  datasets={localDatasets}
-                  onUploaded={async (rec) => {
-                    await refreshServerDatasets();
-                    await handleMountLocalDataset(rec);
-                  }}
-                  onLoadDataset={handleMountLocalDataset}
-                  onDeleteDataset={handleDeleteLocalDataset}
-                />
-              )}
+              {renderActiveDrawerContent()}
             </div>
           </aside>
         )}
@@ -761,11 +843,11 @@ export default function App() {
             onError={showError}
           />
 
-          {/* Drawer Collapse Toggle */}
+          {/* Desktop Drawer Collapse Toggle */}
           <button
             type="button"
             onClick={() => setDrawerOpen((o) => !o)}
-            className="absolute top-3 start-3 z-20 flex items-center justify-center w-8 h-8 border border-slate-700/80 bg-[#0B0F15]/85 backdrop-blur-md text-slate-200 hover:text-white hover:border-slate-500 transition-colors"
+            className="hidden md:flex absolute top-3 start-3 z-20 items-center justify-center w-8 h-8 border border-slate-700/80 bg-[#0B0F15]/85 backdrop-blur-md text-slate-200 hover:text-white hover:border-slate-500 transition-colors"
             aria-label={drawerOpen ? t.collapseDrawer : t.expandDrawer}
           >
             {locale === 'ar' ? (
@@ -777,8 +859,153 @@ export default function App() {
             )}
           </button>
 
-          {/* Floating Geospatial & Language Controls */}
-          <div className="absolute top-3 end-3 z-20 flex flex-wrap items-center justify-end gap-2 pointer-events-none">
+          {/* ===== MOBILE COMPACT COLLAPSIBLE TOP CONTROLS (Galaxy A15 optimized) ===== */}
+          <div className="md:hidden absolute top-2.5 inset-x-2.5 z-20 flex flex-col gap-2 pointer-events-none">
+            {mobileSearchOpen ? (
+              <div className="relative pointer-events-auto">
+                <form
+                  onSubmit={(e) => {
+                    handleSearch(e);
+                  }}
+                  className="flex items-center rounded-lg border border-cyan-500/60 bg-[#0B0F15]/95 backdrop-blur-md shadow-xl"
+                >
+                  <Search className="w-4 h-4 text-cyan-400 ms-3 shrink-0" />
+                  <input
+                    type="text"
+                    autoFocus
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder={t.searchPlaceholder}
+                    className="flex-1 min-w-0 bg-transparent px-2.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setSearchResults([]);
+                      setMobileSearchOpen(false);
+                    }}
+                    className="p-2.5 text-slate-400 hover:text-white"
+                    aria-label="Close search"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </form>
+
+                {(searching || searchResults.length > 0) && (
+                  <div className="mt-1.5 w-full rounded-lg border border-slate-700 bg-[#0D1219]/98 backdrop-blur-md shadow-2xl divide-y divide-slate-800 max-h-56 overflow-y-auto touch-scroll">
+                    {searching && <div className="px-3 py-2.5 text-xs text-slate-400">{t.searchingOsm}</div>}
+                    {searchResults.map((item) => (
+                      <button
+                        key={item.place_id}
+                        type="button"
+                        onClick={() => {
+                          flyToCoordinates(Number(item.lon), Number(item.lat), 3200, -34);
+                          setSearchResults([]);
+                          setMobileSearchOpen(false);
+                        }}
+                        className="w-full text-start px-3 py-2.5 text-xs text-slate-200 active:bg-slate-800"
+                      >
+                        <div className="truncate font-medium">{item.display_name.split(',')[0]}</div>
+                        <div className="truncate text-[11px] text-slate-500">{item.display_name}</div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="flex items-center justify-between gap-2">
+                {/* Compact 3D / 2D / 2.5D pill switcher */}
+                <div className="pointer-events-auto flex items-center rounded-lg border border-slate-700/80 bg-[#0B0F15]/88 backdrop-blur-md p-0.5 shadow-lg">
+                  {(
+                    [
+                      { id: '3D', label: '3D' },
+                      { id: '2D', label: '2D' },
+                      { id: 'COLUMBUS', label: '2.5D' },
+                    ] as Array<{ id: ProjectionMode; label: string }>
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setProjectionMode(m.id)}
+                      className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                        projectionMode === m.id
+                          ? 'bg-cyan-600 text-white'
+                          : 'text-slate-300 active:bg-slate-800'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Compact Search & Collapsible Camera Actions */}
+                <div className="pointer-events-auto flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setMobileSearchOpen(true)}
+                    className="flex items-center justify-center w-9 h-9 rounded-lg border border-slate-700/80 bg-[#0B0F15]/88 backdrop-blur-md text-slate-200 active:bg-slate-800 shadow-lg"
+                    aria-label={t.searchPlaceholder}
+                  >
+                    <Search className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMobileControlsOpen((v) => !v)}
+                    className={`flex items-center justify-center w-9 h-9 rounded-lg border backdrop-blur-md shadow-lg transition-colors ${
+                      mobileControlsOpen
+                        ? 'border-cyan-500/70 bg-cyan-600/90 text-white'
+                        : 'border-slate-700/80 bg-[#0B0F15]/88 text-slate-200 active:bg-slate-800'
+                    }`}
+                    aria-label="Camera controls"
+                  >
+                    <SlidersHorizontal className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Collapsible Mobile Vertical Camera Toolbar */}
+            {mobileControlsOpen && !mobileSearchOpen && (
+              <div className="self-end pointer-events-auto flex flex-col rounded-lg border border-slate-700/80 bg-[#0B0F15]/92 backdrop-blur-md divide-y divide-slate-800 shadow-xl">
+                <button
+                  type="button"
+                  onClick={handleResetNorth}
+                  className="p-2.5 text-slate-200 active:bg-slate-800"
+                  title={t.alignNorth}
+                >
+                  <Compass className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleZoom(0.4)}
+                  className="p-2.5 text-slate-200 active:bg-slate-800"
+                  title={t.zoomIn}
+                >
+                  <Plus className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleZoom(-0.5)}
+                  className="p-2.5 text-slate-200 active:bg-slate-800"
+                  title={t.zoomOut}
+                >
+                  <Minus className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleHome}
+                  className="p-2.5 text-slate-200 active:bg-slate-800"
+                  title={t.homeExtent}
+                >
+                  <Home className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* ===== DESKTOP FLOATING GEOSPATIAL & LANGUAGE CONTROLS ===== */}
+          <div className="hidden md:flex absolute top-3 end-3 z-20 flex-wrap items-center justify-end gap-2 pointer-events-none">
             {/* Location Geocoder (Nominatim OSM - Zero API Key) */}
             <div className="relative pointer-events-auto">
               <form onSubmit={handleSearch} className="flex items-center border border-slate-700/80 bg-[#0B0F15]/90 backdrop-blur-md">
@@ -788,7 +1015,7 @@ export default function App() {
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder={t.searchPlaceholder}
-                  className="w-48 sm:w-56 bg-transparent px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                  className="w-48 lg:w-56 bg-transparent px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
                 />
                 {searchQuery && (
                   <button
@@ -899,18 +1126,18 @@ export default function App() {
 
           {/* Selected Feature Attribute Inspector */}
           {selectedFeature && (
-            <div className="absolute bottom-14 end-3 z-20 w-80 border border-slate-700/80 bg-[#0D1219]/95 backdrop-blur-md p-3 shadow-2xl">
+            <div className="absolute inset-x-2.5 bottom-10 md:inset-x-auto md:bottom-14 md:end-3 z-20 md:w-80 rounded-lg md:rounded-none border border-slate-700/80 bg-[#0D1219]/95 backdrop-blur-md p-3 shadow-2xl">
               <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2 mb-2">
                 <span className="text-xs font-semibold text-white truncate">{selectedFeature.title}</span>
                 <button
                   type="button"
                   onClick={() => setSelectedFeature(null)}
-                  className="text-slate-400 hover:text-white"
+                  className="p-0.5 text-slate-400 hover:text-white"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <X className="w-4 h-4" />
                 </button>
               </div>
-              <div className="space-y-1.5 max-h-52 overflow-y-auto geosurvey-scroll">
+              <div className="space-y-1.5 max-h-44 md:max-h-52 overflow-y-auto geosurvey-scroll touch-scroll">
                 {Object.entries(selectedFeature.properties).map(([k, v]) => (
                   <div key={k} className="flex items-start justify-between gap-3 text-[11px]">
                     <span className="text-slate-400 shrink-0">{k}</span>
@@ -925,9 +1152,9 @@ export default function App() {
 
           {/* Error Toast */}
           {toastError && (
-            <div className="absolute top-14 end-3 z-30 max-w-sm border border-rose-500/50 bg-[#1A1014]/95 px-3 py-2 text-xs text-rose-200 flex items-start justify-between gap-3">
+            <div className="absolute top-14 inset-x-2.5 md:inset-x-auto md:end-3 z-30 md:max-w-sm rounded-lg md:rounded-none border border-rose-500/50 bg-[#1A1014]/95 px-3 py-2 text-xs text-rose-200 flex items-start justify-between gap-3 shadow-xl">
               <span>{toastError}</span>
-              <button type="button" onClick={() => setToastError(null)} className="text-rose-300 hover:text-white">
+              <button type="button" onClick={() => setToastError(null)} className="text-rose-300 hover:text-white shrink-0">
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
@@ -935,7 +1162,7 @@ export default function App() {
 
           {/* Interactive Elevation Profile Tray */}
           {profileResult && (
-            <div className="absolute bottom-12 start-3 end-3 z-20 pointer-events-none">
+            <div className="absolute bottom-10 md:bottom-12 start-2.5 end-2.5 md:start-3 md:end-3 z-20 pointer-events-none">
               <ElevationProfileChart
                 t={t}
                 profile={profileResult}
@@ -948,50 +1175,178 @@ export default function App() {
             </div>
           )}
 
-          {/* Bottom Precision Telemetry Strip */}
-          <footer className="absolute bottom-0 inset-x-0 h-8 z-10 border-t border-slate-800/90 bg-[#090C10]/90 backdrop-blur-md px-4 flex items-center justify-between gap-4 text-[11px] text-slate-400">
-            <div className="flex items-center gap-4 overflow-hidden whitespace-nowrap tabular-nums">
-              <span>
-                {t.latLabel}{' '}
-                <strong className="font-mono text-slate-100 font-medium ltr-nums">
-                  {telemetry.cursorLat !== null ? `${telemetry.cursorLat.toFixed(5)}°` : '—'}
-                </strong>
-              </span>
-              <span>
-                {t.lonLabel}{' '}
-                <strong className="font-mono text-slate-100 font-medium ltr-nums">
-                  {telemetry.cursorLon !== null ? `${telemetry.cursorLon.toFixed(5)}°` : '—'}
-                </strong>
-              </span>
-              <span>
-                {t.elevLabel}{' '}
-                <strong className="font-mono text-cyan-400 font-medium ltr-nums">
-                  {telemetry.cursorElev !== null ? `${telemetry.cursorElev} m` : '—'}
-                </strong>
-              </span>
-              <span className="hidden sm:inline">
-                {t.altLabel}{' '}
-                <strong className="font-mono text-slate-200 font-medium ltr-nums">
-                  {telemetry.camAlt >= 1000
-                    ? `${(telemetry.camAlt / 1000).toFixed(2)} km`
-                    : `${telemetry.camAlt} m`}
-                </strong>
-              </span>
-              <span className="hidden md:inline font-mono ltr-nums">
-                {t.hdgLabel} {telemetry.camHeadingDeg}° · {t.pitchLabel} {telemetry.camPitchDeg}°
-              </span>
-            </div>
+          {/* Mobile Collapsible Bottom Sheet Backdrop + Drawer */}
+          {isMobile && drawerOpen && (
+            <>
+              <button
+                type="button"
+                aria-label={t.collapseDrawer}
+                onClick={() => setDrawerOpen(false)}
+                className="md:hidden fixed inset-0 z-30 bg-black/45 backdrop-blur-[1px]"
+              />
+              <section
+                className={`md:hidden fixed inset-x-0 bottom-[calc(3.5rem+env(safe-area-inset-bottom,0px))] z-40 flex flex-col rounded-t-2xl border-t border-x border-slate-700/90 bg-[#11161E]/98 backdrop-blur-xl shadow-2xl transition-all duration-200 ${
+                  sheetExpanded ? 'h-[78dvh]' : 'h-[50dvh]'
+                }`}
+              >
+                {/* Sheet Handle & Header */}
+                <div className="shrink-0 px-3 pt-2 pb-2 border-b border-slate-800/90">
+                  <div className="mx-auto w-10 h-1 rounded-full bg-slate-600/80 mb-2" />
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <activeTabMeta.icon className="w-4 h-4 text-cyan-400 shrink-0" />
+                      <h2 className="text-sm font-semibold text-white truncate">{activeTabMeta.navLabel}</h2>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setSheetExpanded((e) => !e)}
+                        className="p-1.5 rounded-md text-slate-300 active:bg-slate-800"
+                        aria-label={sheetExpanded ? 'Compact sheet' : 'Expand sheet'}
+                      >
+                        {sheetExpanded ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDrawerOpen(false)}
+                        className="p-1.5 rounded-md text-slate-300 active:bg-slate-800"
+                        aria-label={t.collapseDrawer}
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
 
-            <div className="flex items-center gap-3 shrink-0 truncate max-w-[45%]">
-              <span className="text-slate-300 hidden lg:inline font-mono ltr-nums">{telemetry.projectionLabel}</span>
-              <span aria-hidden="true" className="hidden lg:inline text-slate-600">·</span>
-              <span className="truncate text-slate-500 ltr-nums" title={`${activeImagery.attribution} | ${activeTerrain.attribution}`}>
-                {activeImagery.attribution}
-              </span>
-            </div>
+                {/* Scrollable Sheet Content */}
+                <div className="flex-1 overflow-y-auto geosurvey-scroll touch-scroll p-3.5 pb-6">
+                  {renderActiveDrawerContent()}
+                </div>
+              </section>
+            </>
+          )}
+
+          {/* Bottom Precision Telemetry Strip (Desktop full bar / Mobile tappable collapsible bar) */}
+          <footer
+            onClick={() => {
+              if (isMobile) setTelemetryExpanded((v) => !v);
+            }}
+            className={`absolute bottom-0 inset-x-0 z-10 border-t border-slate-800/90 bg-[#090C10]/92 backdrop-blur-md px-3 md:px-4 text-[11px] text-slate-400 transition-all ${
+              isMobile ? 'cursor-pointer active:bg-[#0D1219]' : 'h-8 flex items-center justify-between gap-4'
+            }`}
+          >
+            {isMobile ? (
+              <div className="py-1.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 whitespace-nowrap tabular-nums">
+                  <div className="flex items-center gap-3 overflow-hidden">
+                    <span className="truncate">
+                      <strong className="font-mono text-slate-100 font-medium ltr-nums">
+                        {telemetry.cursorLat !== null ? `${telemetry.cursorLat.toFixed(4)}°` : '—'}
+                      </strong>
+                      {', '}
+                      <strong className="font-mono text-slate-100 font-medium ltr-nums">
+                        {telemetry.cursorLon !== null ? `${telemetry.cursorLon.toFixed(4)}°` : '—'}
+                      </strong>
+                    </span>
+                    <span className="shrink-0">
+                      <strong className="font-mono text-cyan-400 font-medium ltr-nums">
+                        {telemetry.cursorElev !== null ? `${telemetry.cursorElev} m` : '—'}
+                      </strong>
+                    </span>
+                  </div>
+                  <span className="text-slate-500 shrink-0">
+                    {telemetryExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
+                  </span>
+                </div>
+
+                {telemetryExpanded && (
+                  <div className="pt-1.5 border-t border-slate-800/80 space-y-1 text-[10px]">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono tabular-nums ltr-nums">
+                      <span>
+                        {t.altLabel}:{' '}
+                        <strong className="text-slate-200">
+                          {telemetry.camAlt >= 1000
+                            ? `${(telemetry.camAlt / 1000).toFixed(2)} km`
+                            : `${telemetry.camAlt} m`}
+                        </strong>
+                      </span>
+                      <span>
+                        {t.hdgLabel} {telemetry.camHeadingDeg}° · {t.pitchLabel} {telemetry.camPitchDeg}°
+                      </span>
+                    </div>
+                    <div className="text-slate-300 font-mono ltr-nums">{telemetry.projectionLabel}</div>
+                    <div className="text-slate-500 leading-snug ltr-nums">{activeImagery.attribution}</div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
+                <div className="flex items-center gap-4 overflow-hidden whitespace-nowrap tabular-nums">
+                  <span>
+                    {t.latLabel}{' '}
+                    <strong className="font-mono text-slate-100 font-medium ltr-nums">
+                      {telemetry.cursorLat !== null ? `${telemetry.cursorLat.toFixed(5)}°` : '—'}
+                    </strong>
+                  </span>
+                  <span>
+                    {t.lonLabel}{' '}
+                    <strong className="font-mono text-slate-100 font-medium ltr-nums">
+                      {telemetry.cursorLon !== null ? `${telemetry.cursorLon.toFixed(5)}°` : '—'}
+                    </strong>
+                  </span>
+                  <span>
+                    {t.elevLabel}{' '}
+                    <strong className="font-mono text-cyan-400 font-medium ltr-nums">
+                      {telemetry.cursorElev !== null ? `${telemetry.cursorElev} m` : '—'}
+                    </strong>
+                  </span>
+                  <span>
+                    {t.altLabel}{' '}
+                    <strong className="font-mono text-slate-200 font-medium ltr-nums">
+                      {telemetry.camAlt >= 1000
+                        ? `${(telemetry.camAlt / 1000).toFixed(2)} km`
+                        : `${telemetry.camAlt} m`}
+                    </strong>
+                  </span>
+                  <span className="hidden lg:inline font-mono ltr-nums">
+                    {t.hdgLabel} {telemetry.camHeadingDeg}° · {t.pitchLabel} {telemetry.camPitchDeg}°
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-3 shrink-0 truncate max-w-[45%]">
+                  <span className="text-slate-300 hidden lg:inline font-mono ltr-nums">{telemetry.projectionLabel}</span>
+                  <span aria-hidden="true" className="hidden lg:inline text-slate-600">·</span>
+                  <span className="truncate text-slate-500 ltr-nums" title={`${activeImagery.attribution} | ${activeTerrain.attribution}`}>
+                    {activeImagery.attribution}
+                  </span>
+                </div>
+              </>
+            )}
           </footer>
         </main>
       </div>
+
+      {/* Mobile Native-Style Bottom Navigation Dock (Galaxy A15 friendly thumb reach) */}
+      <nav className="md:hidden shrink-0 grid grid-cols-4 border-t border-slate-800 bg-[#0B0F15] pb-safe z-40">
+        {tabItems.map((tab) => {
+          const Icon = tab.icon;
+          const active = drawerOpen && activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => openWorkspaceTab(tab.id)}
+              className={`relative h-14 flex flex-col items-center justify-center gap-1 transition-colors active:bg-slate-800/70 ${
+                active ? 'text-cyan-400' : 'text-slate-400'
+              }`}
+            >
+              {active && <span className="absolute top-0 inset-x-4 h-0.5 bg-cyan-400 rounded-full" />}
+              <Icon className="w-5 h-5" />
+              <span className="text-[11px] font-medium leading-none truncate max-w-[92%]">{tab.label}</span>
+            </button>
+          );
+        })}
+      </nav>
     </div>
   );
 }

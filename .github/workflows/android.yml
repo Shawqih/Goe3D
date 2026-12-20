@@ -166,6 +166,8 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           node scripts/configure-android.mjs
+          npm install --no-save --legacy-peer-deps sharp
+          node scripts/generate-android-icons.mjs
           npx cap copy android
           chmod +x android/gradlew
 
