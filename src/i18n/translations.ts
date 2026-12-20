@@ -135,6 +135,9 @@ export interface Translations {
   webglLostTitle: string;
   webglLostDesc: string;
   noOsmFound: string;
+  sessionOnlyBadge: string;
+  localProcessingStage: string;
+  terrainCompileServerOnly: string;
 }
 
 const EN: Translations = {
@@ -266,6 +269,9 @@ const EN: Translations = {
   webglLostTitle: 'WebGL Context Suspended',
   webglLostDesc: 'The hardware graphics context was temporarily interrupted. CesiumJS will restore automatically once available.',
   noOsmFound: 'No OpenStreetMap building footprints found in this immediate extent. Try zooming to an urban center.',
+  sessionOnlyBadge: 'Live session (>40 MB)',
+  localProcessingStage: 'Processing directly on device',
+  terrainCompileServerOnly: 'Compiling multi-level Quantized-Mesh .terrain pyramids requires the GeoSurvey server. You can inspect GeoTIFF DEM headers offline here, or open GeoTIFF files as map overlays in Local Store.',
 };
 
 const AR: Translations = {
@@ -397,6 +403,9 @@ const AR: Translations = {
   webglLostTitle: 'توقف سياق الرسوميات WebGL',
   webglLostDesc: 'تم مقاطعة سياق الرسوميات مؤقتاً، وسيتم الاستعادة تلقائياً عند توفره.',
   noOsmFound: 'لم يتم العثور على بصمات مبانٍ في OpenStreetMap ضمن هذا النطاق الضيق. جرّب التقريب لمركز مدينة.',
+  sessionOnlyBadge: 'جلسة حالية (>40 ميجابايت)',
+  localProcessingStage: 'معالجة مباشرة على الجهاز',
+  terrainCompileServerOnly: 'بناء هرم بلاطات التضاريس Quantized-Mesh يتطلب خادم GeoSurvey. يمكنك فحص ملفات GeoTIFF محلياً هنا بدون إنترنت، أو استيرادها كخرائط وطبقة صور من المستودع المحلي.',
 };
 
 export const TRANSLATIONS: Record<Locale, Translations> = {

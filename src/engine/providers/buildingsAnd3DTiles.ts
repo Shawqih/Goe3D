@@ -11,6 +11,7 @@ import {
   Cartographic,
   type Viewer,
 } from 'cesium';
+import { checkBackendAvailable, safeFetchJson } from '../apiClient.ts';
 
 interface OsmBuildingFeature {
   id?: string;
@@ -28,6 +29,15 @@ interface OsmBuildingFeature {
     type: string;
     coordinates: number[][][];
   };
+}
+
+interface OverpassElement {
+  type: string;
+  id: number;
+  nodes?: number[];
+  lat?: number;
+  lon?: number;
+  tags?: Record<string, string>;
 }
 
 export interface OsmBuildingsResult {
@@ -59,34 +69,131 @@ function getBuildingColor(buildingType: string | undefined): Color {
   }
 }
 
+async function fetchOsmBuildingsDirectly(bounds: {
+  west: number;
+  south: number;
+  east: number;
+  north: number;
+}): Promise<{ attribution: string; features: OsmBuildingFeature[] }> {
+  const { west, south, east, north } = bounds;
+  const query = `[out:json][timeout:25];(way["building"](${south},${west},${north},${east}););(._;>;);out body;`;
+  const endpoints = [
+    'https://overpass-api.de/api/interpreter',
+    'https://lz4.overpass-api.de/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter',
+  ];
+
+  let elements: OverpassElement[] | null = null;
+  let lastError = 'Overpass API unavailable';
+
+  for (const endpoint of endpoints) {
+    const res = await safeFetchJson<{ elements?: OverpassElement[] }>(
+      `${endpoint}?data=${encodeURIComponent(query)}`,
+      { headers: { Accept: 'application/json' } }
+    );
+    if (res.ok && res.isJson && Array.isArray(res.data?.elements)) {
+      elements = res.data!.elements!;
+      break;
+    }
+    if (res.error) lastError = res.error;
+  }
+
+  if (!elements) {
+    throw new Error(lastError);
+  }
+
+  const nodeMap = new Map<number, [number, number]>();
+  for (const el of elements) {
+    if (el.type === 'node' && typeof el.lon === 'number' && typeof el.lat === 'number') {
+      nodeMap.set(el.id, [el.lon, el.lat]);
+    }
+  }
+
+  const features: OsmBuildingFeature[] = [];
+  for (const el of elements) {
+    if (el.type !== 'way' || !Array.isArray(el.nodes) || el.nodes.length < 4) continue;
+    const ring: number[][] = [];
+    for (const nid of el.nodes) {
+      const coord = nodeMap.get(nid);
+      if (coord) ring.push(coord);
+    }
+    if (ring.length < 4) continue;
+    const first = ring[0];
+    const last = ring[ring.length - 1];
+    if (first[0] !== last[0] || first[1] !== last[1]) ring.push(first);
+
+    const tags = el.tags || {};
+    const parsedHeight = parseFloat(String(tags.height || '').replace(/[^\d.-]/g, ''));
+    const parsedLevels = parseFloat(String(tags['building:levels'] || '').replace(/[^\d.-]/g, ''));
+    const parsedMinHeight = parseFloat(String(tags.min_height || '').replace(/[^\d.-]/g, ''));
+    const parsedMinLevel = parseFloat(String(tags['building:min_level'] || '').replace(/[^\d.-]/g, ''));
+
+    const height =
+      Number.isFinite(parsedHeight) && parsedHeight > 0
+        ? parsedHeight
+        : Number.isFinite(parsedLevels) && parsedLevels > 0
+          ? parsedLevels * 3.3
+          : 10.5;
+    const minHeight =
+      Number.isFinite(parsedMinHeight) && parsedMinHeight >= 0
+        ? parsedMinHeight
+        : Number.isFinite(parsedMinLevel) && parsedMinLevel >= 0
+          ? parsedMinLevel * 3.3
+          : 0;
+
+    features.push({
+      id: `osm-way-${el.id}`,
+      properties: {
+        osmId: el.id,
+        name: tags.name || tags['addr:housename'] || null,
+        building: tags.building || 'yes',
+        height: Number(height.toFixed(2)),
+        minHeight: Number(minHeight.toFixed(2)),
+        levels: Number.isFinite(parsedLevels) ? parsedLevels : null,
+        roofShape: tags['roof:shape'] || null,
+        source: 'OpenStreetMap (ODbL)',
+      },
+      geometry: { type: 'Polygon', coordinates: [ring] },
+    });
+  }
+
+  return { attribution: '© OpenStreetMap contributors (ODbL)', features };
+}
+
 /**
- * Fetch genuine OpenStreetMap building footprints & height attributes around the current camera view
- * via /api/osm/buildings and extrude 3D building models clamped to the active terrain elevation.
+ * Fetch genuine OpenStreetMap building footprints & height attributes around the current camera view.
+ * Uses /api/osm/buildings when backend is available, otherwise queries public Overpass API directly (Android APK).
  */
 export async function loadOsmBuildingsInExtent(
   viewer: Viewer,
   bounds: { west: number; south: number; east: number; north: number }
 ): Promise<OsmBuildingsResult> {
-  const resp = await fetch('/api/osm/buildings', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(bounds),
-  });
+  let geojson: { attribution?: string; features?: OsmBuildingFeature[] };
+  const hasBackend = await checkBackendAvailable();
 
-  if (!resp.ok) {
-    const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || `OSM buildings fetch failed (${resp.status})`);
+  if (hasBackend) {
+    const res = await safeFetchJson<{ attribution?: string; features?: OsmBuildingFeature[] }>(
+      '/api/osm/buildings',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bounds),
+      }
+    );
+    if (res.ok && res.isJson && res.data) {
+      geojson = res.data;
+    } else if (res.isHtmlFallback) {
+      geojson = await fetchOsmBuildingsDirectly(bounds);
+    } else {
+      throw new Error(res.error || `OSM buildings fetch failed (${res.status})`);
+    }
+  } else {
+    geojson = await fetchOsmBuildingsDirectly(bounds);
   }
-
-  const geojson = (await resp.json()) as {
-    attribution?: string;
-    features?: OsmBuildingFeature[];
-  };
 
   const features = geojson.features || [];
   const dataSource = new CustomDataSource('OSM 3D Buildings');
 
-  // Sample terrain elevation at each building centroid for accurate terrain grounding
   const centroids: Cartographic[] = [];
   const validFeatures: OsmBuildingFeature[] = [];
 

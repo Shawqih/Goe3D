@@ -1,5 +1,7 @@
 import { useRef, useState } from 'react';
 import { Cpu, Download, FileUp, Mountain, Trash2 } from 'lucide-react';
+import { checkBackendAvailable, safeFetchJson } from '../engine/apiClient.ts';
+import { inspectGeoTiffBlobLocally } from '../engine/localImportEngine.ts';
 import type { CompiledTerrainDataset, DemInspectionResult } from '../engine/types.ts';
 import type { Translations } from '../i18n/translations.ts';
 
@@ -51,12 +53,28 @@ export function DrawerPipeline({
 
     setInspecting(true);
     try {
+      const hasBackend = await checkBackendAvailable();
+      // Inspect locally via Blob range-reads in offline/Android mode or for huge (>45 MB) GeoTIFFs
+      if (!hasBackend || file.size > 45 * 1024 * 1024) {
+        const localInspection = await inspectGeoTiffBlobLocally(file);
+        setInspection(localInspection);
+        return;
+      }
+
       const form = new FormData();
       form.append('file', file);
-      const resp = await fetch('/api/terrain/inspect-geotiff', { method: 'POST', body: form });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Inspection failed');
-      setInspection(data as DemInspectionResult);
+      const res = await safeFetchJson<DemInspectionResult>('/api/terrain/inspect-geotiff', {
+        method: 'POST',
+        body: form,
+      });
+      if (res.ok && res.isJson && res.data) {
+        setInspection(res.data);
+      } else if (res.isHtmlFallback || res.status === 0) {
+        const localInspection = await inspectGeoTiffBlobLocally(file);
+        setInspection(localInspection);
+      } else {
+        throw new Error(res.error || 'Inspection failed');
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to inspect GeoTIFF.');
     } finally {
@@ -69,14 +87,28 @@ export function DrawerPipeline({
     setCompilingFile(true);
     setErrorMsg(null);
     try {
+      const hasBackend = await checkBackendAvailable();
+      if (!hasBackend) {
+        setErrorMsg(t.terrainCompileServerOnly);
+        return;
+      }
+
       const form = new FormData();
       form.append('file', selectedFile);
       form.append('name', selectedFile.name.replace(/\.(tiff?|geotiff)$/i, ''));
       form.append('maxZoom', copZoom);
-      const resp = await fetch('/api/terrain/process-geotiff', { method: 'POST', body: form });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Compilation failed');
-      onCompiled(data as CompiledTerrainDataset);
+      const res = await safeFetchJson<CompiledTerrainDataset>('/api/terrain/process-geotiff', {
+        method: 'POST',
+        body: form,
+      });
+      if (res.isHtmlFallback) {
+        setErrorMsg(t.terrainCompileServerOnly);
+        return;
+      }
+      if (!res.ok || !res.isJson || !res.data) {
+        throw new Error(res.error || 'Compilation failed');
+      }
+      onCompiled(res.data);
       setSelectedFile(null);
       setInspection(null);
     } catch (err) {
@@ -91,7 +123,13 @@ export function DrawerPipeline({
     setImportingCop(true);
     setErrorMsg(null);
     try {
-      const resp = await fetch('/api/terrain/import-copernicus', {
+      const hasBackend = await checkBackendAvailable();
+      if (!hasBackend) {
+        setErrorMsg(t.terrainCompileServerOnly);
+        return;
+      }
+
+      const res = await safeFetchJson<CompiledTerrainDataset>('/api/terrain/import-copernicus', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -102,9 +140,14 @@ export function DrawerPipeline({
           maxZoom: Number(copZoom),
         }),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Copernicus import failed');
-      onCompiled(data as CompiledTerrainDataset);
+      if (res.isHtmlFallback) {
+        setErrorMsg(t.terrainCompileServerOnly);
+        return;
+      }
+      if (!res.ok || !res.isJson || !res.data) {
+        throw new Error(res.error || 'Copernicus import failed');
+      }
+      onCompiled(res.data);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Copernicus import failed.');
     } finally {

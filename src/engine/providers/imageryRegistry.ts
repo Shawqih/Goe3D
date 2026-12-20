@@ -1,13 +1,16 @@
 import {
   Credit,
   Ellipsoid,
+  Event as CesiumEvent,
   OpenStreetMapImageryProvider,
   Rectangle,
   SingleTileImageryProvider,
   UrlTemplateImageryProvider,
   WebMapServiceImageryProvider,
+  WebMercatorTilingScheme,
   type ImageryProvider,
 } from 'cesium';
+import { getSessionTileMap } from '../indexedDbStore.ts';
 import type { ImageryProviderConfig } from '../types.ts';
 
 export const BUILTIN_IMAGERY_PROVIDERS: ImageryProviderConfig[] = [
@@ -53,7 +56,66 @@ export const BUILTIN_IMAGERY_PROVIDERS: ImageryProviderConfig[] = [
   },
 ];
 
+function createOfflineZipTileProvider(datasetId: string, attribution: string): ImageryProvider {
+  const tileMap = getSessionTileMap(datasetId) || new Map<string, string>();
+  const tilingScheme = new WebMercatorTilingScheme();
+  const errorEvent = new CesiumEvent();
+  const credit = new Credit(attribution, true);
+  let maxZ = 18;
+  let minZ = 0;
+
+  if (tileMap.size > 0) {
+    maxZ = 0;
+    minZ = 22;
+    for (const key of tileMap.keys()) {
+      const z = parseInt(key.split('/')[0], 10);
+      if (Number.isFinite(z)) {
+        if (z > maxZ) maxZ = z;
+        if (z < minZ) minZ = z;
+      }
+    }
+  }
+
+  const provider = {
+    tileWidth: 256,
+    tileHeight: 256,
+    maximumLevel: maxZ,
+    minimumLevel: minZ,
+    tilingScheme,
+    rectangle: tilingScheme.rectangle,
+    errorEvent,
+    credit,
+    ready: true,
+    hasAlphaChannel: true,
+    proxy: undefined,
+    tileDiscardPolicy: undefined,
+    getTileCredits() {
+      return undefined;
+    },
+    requestImage(x: number, y: number, level: number) {
+      const url = tileMap.get(`${level}/${x}/${y}`);
+      if (!url) return undefined;
+      return new Promise<HTMLImageElement>((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = (err) => reject(err);
+        img.src = url;
+      });
+    },
+    pickFeatures() {
+      return undefined;
+    },
+  };
+
+  return provider as unknown as ImageryProvider;
+}
+
 export function instantiateImageryProvider(config: ImageryProviderConfig): ImageryProvider {
+  if (config.url.startsWith('local-tilemap://')) {
+    const datasetId = config.url.replace('local-tilemap://', '').split('/')[0];
+    return createOfflineZipTileProvider(datasetId, config.attribution);
+  }
+
   if (config.kind === 'osm') {
     return new OpenStreetMapImageryProvider({
       url: config.url,

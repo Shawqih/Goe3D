@@ -1,5 +1,7 @@
 import { useRef, useState } from 'react';
 import { FolderOpen, HardDrive, Plus, Trash2, Upload } from 'lucide-react';
+import { checkBackendAvailable, safeFetchJson } from '../engine/apiClient.ts';
+import { importDatasetLocally } from '../engine/localImportEngine.ts';
 import type { LocalDatasetRecord } from '../engine/types.ts';
 import type { Translations } from '../i18n/translations.ts';
 
@@ -10,6 +12,8 @@ interface DrawerLocalStoreProps {
   onLoadDataset: (record: LocalDatasetRecord) => void;
   onDeleteDataset: (record: LocalDatasetRecord) => void;
 }
+
+const DIRECT_LOCAL_THRESHOLD_BYTES = 45 * 1024 * 1024;
 
 const CRS_OPTIONS = [
   { value: 'auto', label: 'Auto (WGS84 / Web Mercator)' },
@@ -28,7 +32,8 @@ const CRS_OPTIONS = [
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 export function DrawerLocalStore({
@@ -45,36 +50,96 @@ export function DrawerLocalStore({
   const [crsPreset, setCrsPreset] = useState('auto');
   const [customEpsg, setCustomEpsg] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [progressPct, setProgressPct] = useState(0);
+  const [progressStage, setProgressStage] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const uploadToServer = async (file: File, resolvedCrs: string) => {
+    const form = new FormData();
+    form.append('file', file);
+    if (name.trim()) form.append('name', name.trim());
+    if (attribution.trim()) form.append('attribution', attribution.trim());
+    if (license.trim()) form.append('license', license.trim());
+    form.append('sourceCrs', resolvedCrs);
+
+    return safeFetchJson<LocalDatasetRecord>('/api/datasets/upload', {
+      method: 'POST',
+      body: form,
+    });
+  };
 
   const handleUpload = async (file: File | null) => {
     if (!file) return;
     setUploading(true);
+    setProgressPct(5);
+    setProgressStage('');
     setErrorMsg(null);
+
+    const resolvedCrs =
+      crsPreset === 'custom'
+        ? customEpsg.trim() || 'EPSG:4326'
+        : crsPreset;
+
+    const runLocalImport = async () => {
+      setProgressStage(t.localProcessingStage);
+      return importDatasetLocally(file, {
+        name: name.trim() || undefined,
+        attribution: attribution.trim() || undefined,
+        license: license.trim() || undefined,
+        sourceCrs: resolvedCrs,
+        onProgress: (pct, stage) => {
+          setProgressPct(pct);
+          setProgressStage(stage ? `${t.localProcessingStage} (${stage})` : t.localProcessingStage);
+        },
+      });
+    };
+
     try {
-      const form = new FormData();
-      form.append('file', file);
-      if (name.trim()) form.append('name', name.trim());
-      if (attribution.trim()) form.append('attribution', attribution.trim());
-      if (license.trim()) form.append('license', license.trim());
+      const hasBackend = await checkBackendAvailable();
+      let record: LocalDatasetRecord;
 
-      const resolvedCrs =
-        crsPreset === 'custom'
-          ? customEpsg.trim() || 'EPSG:4326'
-          : crsPreset;
-      form.append('sourceCrs', resolvedCrs);
+      // In standalone Android APK (no backend) OR for huge files (>45 MB), process directly on-device
+      // with streaming parsers & Blob range reads to prevent HTML fallback errors and HTTP memory bloat.
+      if (!hasBackend || file.size > DIRECT_LOCAL_THRESHOLD_BYTES) {
+        try {
+          record = await runLocalImport();
+        } catch (localErr) {
+          const msg = localErr instanceof Error ? localErr.message : '';
+          // Multi-file 3D Tiles ZIP bundles require server extraction if backend is reachable
+          if (hasBackend && msg.includes('GeoSurvey server')) {
+            setProgressPct(35);
+            setProgressStage('Server');
+            const res = await uploadToServer(file, resolvedCrs);
+            if (!res.ok || !res.isJson || !res.data) {
+              throw new Error(res.error || 'Upload failed');
+            }
+            record = res.data;
+          } else {
+            throw localErr;
+          }
+        }
+      } else {
+        const res = await uploadToServer(file, resolvedCrs);
+        if (res.ok && res.isJson && res.data) {
+          record = res.data;
+        } else if (res.isHtmlFallback || res.status === 0) {
+          // Graceful automatic fallback to offline streaming parser if backend became unreachable or returned HTML
+          record = await runLocalImport();
+        } else {
+          throw new Error(res.error || 'Dataset upload failed.');
+        }
+      }
 
-      const resp = await fetch('/api/datasets/upload', { method: 'POST', body: form });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Upload failed');
-
-      onUploaded(data as LocalDatasetRecord);
+      setProgressPct(100);
+      onUploaded(record);
       setName('');
       setAttribution('');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Dataset upload failed.');
     } finally {
       setUploading(false);
+      setProgressPct(0);
+      setProgressStage('');
       if (inputRef.current) inputRef.current.value = '';
     }
   };
@@ -143,7 +208,7 @@ export function DrawerLocalStore({
           <input
             ref={inputRef}
             type="file"
-            accept=".dxf,.geojson,.json,.kml,.kmz,.zip,.gpx,.csv,.txt,.xyz,.wkt,.tif,.tiff,.geotiff,.glb,.gltf"
+            accept=".dxf,.geojson,.json,.kml,.kmz,.zip,.gpx,.csv,.txt,.xyz,.wkt,.tif,.tiff,.geotiff,.glb,.gltf,*/*"
             className="hidden"
             onChange={(e) => handleUpload(e.target.files?.[0] || null)}
           />
@@ -157,6 +222,21 @@ export function DrawerLocalStore({
             <Plus className="w-3.5 h-3.5" />
             <span>{uploading ? t.indexingDataset : t.selectFileLocal}</span>
           </button>
+
+          {uploading && (
+            <div className="space-y-1 pt-0.5">
+              <div className="flex items-center justify-between text-[10px] text-cyan-300">
+                <span className="truncate">{progressStage || t.indexingDataset}</span>
+                <span className="font-mono tabular-nums ltr-nums ms-2">{progressPct}%</span>
+              </div>
+              <div className="h-1.5 w-full bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-cyan-500 transition-all duration-150"
+                  style={{ width: `${Math.max(4, Math.min(100, progressPct))}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           <div className="text-[10px] font-mono text-slate-500 text-center ltr-nums">
             .DXF · .SHP(.ZIP) · .GEOJSON · .KML/.KMZ · .GPX · .CSV/.WKT · .TIF · .GLB · 3DTILES
@@ -196,6 +276,7 @@ export function DrawerLocalStore({
                     <div className="text-xs font-medium text-slate-100 truncate">{ds.name}</div>
                     <div className="text-[11px] font-mono tabular-nums text-slate-500 truncate ltr-nums">
                       {ds.format} · {formatBytes(ds.fileSizeBytes)}
+                      {ds.featureCount ? ` · ${ds.featureCount.toLocaleString()} feat` : ''}
                       {ds.sourceCrs ? ` · ${ds.sourceCrs}` : ''} · {ds.license}
                     </div>
                   </div>
@@ -208,7 +289,9 @@ export function DrawerLocalStore({
                   </button>
                 </div>
                 <div className="flex items-center justify-between gap-2 pt-1">
-                  <span className="text-[11px] text-slate-500 truncate">{ds.attribution}</span>
+                  <span className="text-[11px] text-slate-500 truncate">
+                    {ds.sessionOnly ? t.sessionOnlyBadge : ds.attribution}
+                  </span>
                   <button
                     type="button"
                     onClick={() => onLoadDataset(ds)}

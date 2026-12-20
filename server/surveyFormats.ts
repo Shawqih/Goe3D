@@ -34,12 +34,26 @@ const ACI_COLORS: Record<number, string> = {
 };
 
 function tokenizeDxf(text: string): DxfPair[] {
-  const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
   const pairs: DxfPair[] = [];
-  for (let i = 0; i + 1 < lines.length; i += 2) {
-    const code = parseInt(lines[i].trim(), 10);
-    if (!Number.isFinite(code)) continue;
-    pairs.push({ code, value: lines[i + 1].trim() });
+  const len = text.length;
+  let pos = 0;
+  let pendingCode: number | null = null;
+
+  while (pos < len) {
+    let nl = text.indexOf('\n', pos);
+    if (nl === -1) nl = len;
+    let end = nl;
+    if (end > pos && text.charCodeAt(end - 1) === 13) end--;
+    const line = text.slice(pos, end).trim();
+    pos = nl + 1;
+
+    if (pendingCode === null) {
+      const code = parseInt(line, 10);
+      if (Number.isFinite(code)) pendingCode = code;
+    } else {
+      pairs.push({ code: pendingCode, value: line });
+      pendingCode = null;
+    }
   }
   return pairs;
 }
@@ -771,7 +785,7 @@ export async function convertGeoTiffToMapOverlay(tiffBuffer: Buffer): Promise<{
   const origW = image.getWidth();
   const origH = image.getHeight();
   const bbox = image.getBoundingBox();
-  const maxDim = 1024;
+  const maxDim = 2048;
   const scale = Math.max(1, origW / maxDim, origH / maxDim);
   const targetW = Math.max(1, Math.round(origW / scale));
   const targetH = Math.max(1, Math.round(origH / scale));

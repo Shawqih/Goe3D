@@ -66,6 +66,9 @@ export interface LocalDatasetRecord {
   bounds?: [number, number, number, number];
   sourceCrs?: string;
   createdAt: string;
+  isClientLocal?: boolean;
+  featureCount?: number;
+  sessionOnly?: boolean;
 }
 
 export interface ActiveVectorLayer {

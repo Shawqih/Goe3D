@@ -32,13 +32,21 @@ import { DrawerPipeline } from './components/DrawerPipeline.tsx';
 import { DrawerProviders } from './components/DrawerProviders.tsx';
 import { DrawerSurvey } from './components/DrawerSurvey.tsx';
 import { ElevationProfileChart } from './components/ElevationProfileChart.tsx';
+import { checkBackendAvailable, safeFetchJson } from './engine/apiClient.ts';
+import {
+  deleteClientDataset,
+  getClientDatasetBlob,
+  getSessionObjectUrl,
+  listClientDatasets,
+  registerSessionObjectUrl,
+} from './engine/indexedDbStore.ts';
 import { loadLocal3DDataset, loadOsmBuildingsInExtent } from './engine/providers/buildingsAnd3DTiles.ts';
 import {
   BUILTIN_IMAGERY_PROVIDERS,
   instantiateGeoTiffOverlayProvider,
 } from './engine/providers/imageryRegistry.ts';
 import { BUILTIN_TERRAIN_PROVIDERS } from './engine/providers/terrainRegistry.ts';
-import { loadVectorDataset } from './engine/providers/vectorLoader.ts';
+import { loadVectorDataset, type LoadedVectorHandle } from './engine/providers/vectorLoader.ts';
 import type {
   Active3DTilesLayer,
   ActiveVectorLayer,
@@ -69,7 +77,8 @@ interface GeocodeItem {
 export default function App() {
   const viewerRef = useRef<Viewer | null>(null);
   const osmDataSourceRef = useRef<DataSource | null>(null);
-  const vectorSourcesRef = useRef<Map<string, DataSource>>(new Map());
+  const vectorSourcesRef = useRef<Map<string, LoadedVectorHandle>>(new Map());
+  const sessionDatasetsRef = useRef<LocalDatasetRecord[]>([]);
   const geotiffOverlaysRef = useRef<
     Map<string, { layer: ImageryLayer; bounds: [number, number, number, number] }>
   >(new Map());
@@ -173,54 +182,75 @@ export default function App() {
     setToastError(msg);
   }, []);
 
-  // Load backend capabilities and locally stored datasets
+  // Load backend capabilities (when reachable) and merge with client-local IndexedDB & live session datasets
   const refreshServerDatasets = useCallback(async () => {
     try {
-      const [healthRes, dsRes] = await Promise.all([fetch('/api/health'), fetch('/api/datasets')]);
-      if (healthRes.ok) {
-        const h = (await healthRes.json()) as { gdalAvailable?: boolean };
-        setGdalAvailable(Boolean(h.gdalAvailable));
-      }
-      if (dsRes.ok) {
-        const data = (await dsRes.json()) as {
-          terrain: CompiledTerrainDataset[];
-          local: LocalDatasetRecord[];
-        };
-        setCompiledTerrains(data.terrain || []);
-        setLocalDatasets(data.local || []);
+      const clientLocal = await listClientDatasets();
+      let serverTerrain: CompiledTerrainDataset[] = [];
+      let serverLocal: LocalDatasetRecord[] = [];
 
-        const compiledAsProviders: TerrainProviderConfig[] = (data.terrain || []).map((t) => ({
-          id: t.id,
-          name: t.name,
-          kind: 'quantized-mesh',
-          url: t.layerUrl,
-          attribution: t.attribution,
-          license: t.license,
-          bounds: t.bounds,
-          maxZoom: t.maxZoom,
-          minElevation: t.minElevation,
-          maxElevation: t.maxElevation,
-          sourceCrs: `${t.sourceCrs} → ${t.targetCrs}`,
-          reprojectionEngine: t.reprojectionEngine,
+      const hasBackend = await checkBackendAvailable();
+      if (hasBackend) {
+        const [healthRes, dsRes] = await Promise.all([
+          safeFetchJson<{ gdalAvailable?: boolean }>('/api/health'),
+          safeFetchJson<{ terrain?: CompiledTerrainDataset[]; local?: LocalDatasetRecord[] }>(
+            '/api/datasets'
+          ),
+        ]);
+        if (healthRes.ok && healthRes.isJson && healthRes.data) {
+          setGdalAvailable(Boolean(healthRes.data.gdalAvailable));
+        }
+        if (dsRes.ok && dsRes.isJson && dsRes.data) {
+          serverTerrain = dsRes.data.terrain || [];
+          serverLocal = dsRes.data.local || [];
+        }
+      } else {
+        setGdalAvailable(false);
+      }
+
+      const mergedMap = new Map<string, LocalDatasetRecord>();
+      for (const item of sessionDatasetsRef.current) mergedMap.set(item.id, item);
+      for (const item of clientLocal) {
+        if (!mergedMap.has(item.id)) mergedMap.set(item.id, item);
+      }
+      for (const item of serverLocal) mergedMap.set(item.id, item);
+      const mergedLocal = Array.from(mergedMap.values()).sort((a, b) =>
+        b.createdAt.localeCompare(a.createdAt)
+      );
+
+      setCompiledTerrains(serverTerrain);
+      setLocalDatasets(mergedLocal);
+
+      const compiledAsProviders: TerrainProviderConfig[] = serverTerrain.map((tr) => ({
+        id: tr.id,
+        name: tr.name,
+        kind: 'quantized-mesh',
+        url: tr.layerUrl,
+        attribution: tr.attribution,
+        license: tr.license,
+        bounds: tr.bounds,
+        maxZoom: tr.maxZoom,
+        minElevation: tr.minElevation,
+        maxElevation: tr.maxElevation,
+        sourceCrs: `${tr.sourceCrs} → ${tr.targetCrs}`,
+        reprojectionEngine: tr.reprojectionEngine,
+      }));
+      setTerrainList([...BUILTIN_TERRAIN_PROVIDERS, ...compiledAsProviders]);
+
+      const localImageryProviders: ImageryProviderConfig[] = mergedLocal
+        .filter((d) => d.category === 'imagery' && !d.bounds)
+        .map((d) => ({
+          id: d.id,
+          name: `${d.name} (Offline)`,
+          kind: 'local-xyz',
+          url: d.url,
+          attribution: d.attribution,
+          license: d.license,
+          maximumLevel: 19,
         }));
-
-        setTerrainList([...BUILTIN_TERRAIN_PROVIDERS, ...compiledAsProviders]);
-
-        const localImageryProviders: ImageryProviderConfig[] = (data.local || [])
-          .filter((d) => d.category === 'imagery' && !d.bounds)
-          .map((d) => ({
-            id: d.id,
-            name: `${d.name} (Offline)`,
-            kind: 'local-xyz',
-            url: d.url,
-            attribution: d.attribution,
-            license: d.license,
-            maximumLevel: 19,
-          }));
-        setImageryList([...BUILTIN_IMAGERY_PROVIDERS, ...localImageryProviders]);
-      }
+      setImageryList([...BUILTIN_IMAGERY_PROVIDERS, ...localImageryProviders]);
     } catch {
-      // Server fetch non-fatal on startup
+      // Non-fatal on startup
     }
   }, []);
 
@@ -312,10 +342,30 @@ export default function App() {
 
     setSearching(true);
     try {
-      const resp = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`);
-      if (resp.ok) {
-        const items = (await resp.json()) as GeocodeItem[];
+      const hasBackend = await checkBackendAvailable();
+      let items: GeocodeItem[] | null = null;
+
+      if (hasBackend) {
+        const res = await safeFetchJson<GeocodeItem[]>(`/api/geocode?q=${encodeURIComponent(q)}`);
+        if (res.ok && res.isJson && Array.isArray(res.data)) {
+          items = res.data;
+        }
+      }
+
+      if (!items) {
+        const nomRes = await safeFetchJson<GeocodeItem[]>(
+          `https://nominatim.openstreetmap.org/search?format=json&limit=6&q=${encodeURIComponent(q)}`,
+          { headers: { Accept: 'application/json' } }
+        );
+        if (nomRes.ok && nomRes.isJson && Array.isArray(nomRes.data)) {
+          items = nomRes.data;
+        }
+      }
+
+      if (items) {
         setSearchResults(items);
+      } else {
+        showError('Geocoding search unavailable.');
       }
     } catch {
       showError('Geocoding search unavailable.');
@@ -394,6 +444,21 @@ export default function App() {
     setOsmBuildingCount(null);
   };
 
+  const resolveClientUrl = async (record: LocalDatasetRecord): Promise<string> => {
+    if (!record.isClientLocal) return record.url;
+    const live = getSessionObjectUrl(record.id);
+    if (live) return live;
+    if (record.url.startsWith('blob:') || record.url.startsWith('session://')) {
+      const blob = await getClientDatasetBlob(record.id);
+      if (blob) {
+        const created = URL.createObjectURL(blob);
+        registerSessionObjectUrl(record.id, created);
+        return created;
+      }
+    }
+    return record.url;
+  };
+
   const handleMountLocalDataset = async (record: LocalDatasetRecord) => {
     const viewer = viewerRef.current;
     if (!viewer) return;
@@ -406,15 +471,16 @@ export default function App() {
             setActiveTab('layers');
             return;
           }
+          const resolvedUrl = await resolveClientUrl(record);
           const provider = await instantiateGeoTiffOverlayProvider(
-            record.url,
+            resolvedUrl,
             record.bounds,
             record.attribution
           );
           const layer = viewer.imageryLayers.addImageryProvider(provider);
           geotiffOverlaysRef.current.set(record.id, { layer, bounds: record.bounds });
           setVectorLayers((prev) => [
-            ...prev,
+            ...prev.filter((l) => l.id !== record.id),
             {
               id: record.id,
               name: record.name,
@@ -440,10 +506,11 @@ export default function App() {
           if (existing.kind === 'tileset') await viewer.flyTo(existing.tileset);
           return;
         }
-        const loaded = await loadLocal3DDataset(viewer, record.url, record.format);
+        const resolvedUrl = await resolveClientUrl(record);
+        const loaded = await loadLocal3DDataset(viewer, resolvedUrl, record.format);
         tiles3dSourcesRef.current.set(record.id, loaded);
         setTiles3dLayers((prev) => [
-          ...prev,
+          ...prev.filter((l) => l.id !== record.id),
           {
             id: record.id,
             name: record.name,
@@ -459,18 +526,24 @@ export default function App() {
 
       if (record.category === 'vectors') {
         if (vectorSourcesRef.current.has(record.id)) {
-          await viewer.flyTo(vectorSourcesRef.current.get(record.id)!);
+          vectorSourcesRef.current.get(record.id)!.flyTo(viewer);
           return;
         }
-        const res = await loadVectorDataset(viewer, record.url, record.format, record.name);
-        vectorSourcesRef.current.set(record.id, res.dataSource);
+        const handle = await loadVectorDataset(
+          viewer,
+          record.url,
+          record.format,
+          record.name,
+          record.id
+        );
+        vectorSourcesRef.current.set(record.id, handle);
         setVectorLayers((prev) => [
-          ...prev,
+          ...prev.filter((l) => l.id !== record.id),
           {
             id: record.id,
             name: record.name,
             format: record.format,
-            featureCount: res.featureCount,
+            featureCount: handle.featureCount,
             visible: true,
             attribution: record.attribution,
             license: record.license,
@@ -493,7 +566,7 @@ export default function App() {
         setVectorLayers((prev) => prev.filter((l) => l.id !== record.id));
       }
       if (vectorSourcesRef.current.has(record.id)) {
-        viewer.dataSources.remove(vectorSourcesRef.current.get(record.id)!, true);
+        vectorSourcesRef.current.get(record.id)!.remove(viewer);
         vectorSourcesRef.current.delete(record.id);
         setVectorLayers((prev) => prev.filter((l) => l.id !== record.id));
       }
@@ -505,7 +578,12 @@ export default function App() {
         setTiles3dLayers((prev) => prev.filter((l) => l.id !== record.id));
       }
     }
-    await fetch(`/api/datasets/${record.category}/${record.id}`, { method: 'DELETE' });
+    sessionDatasetsRef.current = sessionDatasetsRef.current.filter((d) => d.id !== record.id);
+    if (record.isClientLocal) {
+      await deleteClientDataset(record.id);
+    } else if (await checkBackendAvailable()) {
+      await safeFetchJson(`/api/datasets/${record.category}/${record.id}`, { method: 'DELETE' });
+    }
     await refreshServerDatasets();
   };
 
@@ -513,7 +591,9 @@ export default function App() {
     if (activeTerrainId === id) {
       setActiveTerrainId('terrarium-global');
     }
-    await fetch(`/api/datasets/terrain/${id}`, { method: 'DELETE' });
+    if (await checkBackendAvailable()) {
+      await safeFetchJson(`/api/datasets/terrain/${id}`, { method: 'DELETE' });
+    }
     await refreshServerDatasets();
   };
 
@@ -588,11 +668,15 @@ export default function App() {
               );
               return;
             }
-            const ds = vectorSourcesRef.current.get(id);
-            if (!ds) return;
-            ds.show = !ds.show;
+            const handle = vectorSourcesRef.current.get(id);
+            if (!handle) return;
             setVectorLayers((prev) =>
-              prev.map((l) => (l.id === id ? { ...l, visible: ds.show } : l))
+              prev.map((l) => {
+                if (l.id !== id) return l;
+                const nextVisible = !l.visible;
+                handle.setVisible(nextVisible);
+                return { ...l, visible: nextVisible };
+              })
             );
           }}
           onFlyToVectorLayer={(id) => {
@@ -602,9 +686,9 @@ export default function App() {
               collapseIfMobile();
               return;
             }
-            const ds = vectorSourcesRef.current.get(id);
-            if (ds && viewerRef.current) {
-              viewerRef.current.flyTo(ds);
+            const handle = vectorSourcesRef.current.get(id);
+            if (handle && viewerRef.current) {
+              handle.flyTo(viewerRef.current);
               collapseIfMobile();
             }
           }}
@@ -616,8 +700,8 @@ export default function App() {
               setVectorLayers((prev) => prev.filter((l) => l.id !== id));
               return;
             }
-            const ds = vectorSourcesRef.current.get(id);
-            if (ds && viewerRef.current) viewerRef.current.dataSources.remove(ds, true);
+            const handle = vectorSourcesRef.current.get(id);
+            if (handle && viewerRef.current) handle.remove(viewerRef.current);
             vectorSourcesRef.current.delete(id);
             setVectorLayers((prev) => prev.filter((l) => l.id !== id));
           }}
@@ -717,6 +801,12 @@ export default function App() {
           t={t}
           datasets={localDatasets}
           onUploaded={async (rec) => {
+            if (rec.isClientLocal) {
+              sessionDatasetsRef.current = [
+                rec,
+                ...sessionDatasetsRef.current.filter((d) => d.id !== rec.id),
+              ];
+            }
             await refreshServerDatasets();
             await handleMountLocalDataset(rec);
             collapseIfMobile();

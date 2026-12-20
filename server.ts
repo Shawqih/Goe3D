@@ -32,12 +32,30 @@ const app = express();
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-app.use(express.json({ limit: '25mb' }));
+app.use(express.json({ limit: '100mb' }));
 
 const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 150 * 1024 * 1024 },
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      fs.mkdirSync(GEODATA_DIRS.tmp, { recursive: true });
+      cb(null, GEODATA_DIRS.tmp);
+    },
+    filename: (_req, file, cb) => {
+      const safeExt = path.extname(file.originalname).toLowerCase().replace(/[^a-z0-9.]/g, '');
+      cb(null, `upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${safeExt}`);
+    },
+  }),
+  limits: { fileSize: 1024 * 1024 * 1024 }, // 1 GB max per map/CAD/DEM file
 });
+
+function safeUnlink(filePath?: string): void {
+  if (!filePath) return;
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  } catch {
+    // ignore cleanup failure
+  }
+}
 
 // Serve CesiumJS static assets locally (Workers, Assets, ThirdParty, Widgets) — 100% independent of Cesium ion
 const cesiumBuildPath = path.resolve(process.cwd(), 'node_modules/cesium/Build/Cesium');
@@ -69,11 +87,14 @@ app.post('/api/terrain/inspect-geotiff', upload.single('file'), async (req, res)
       res.status(400).json({ error: 'No GeoTIFF file uploaded.' });
       return;
     }
-    const info = await inspectGeoTiffBuffer(req.file.buffer);
+    const buf = fs.readFileSync(req.file.path);
+    const info = await inspectGeoTiffBuffer(buf);
     res.json(info);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to inspect GeoTIFF.';
     res.status(400).json({ error: message });
+  } finally {
+    safeUnlink(req.file?.path);
   }
 });
 
@@ -87,8 +108,9 @@ app.post('/api/terrain/process-geotiff', upload.single('file'), async (req, res)
     const maxZoom = Math.min(13, Math.max(8, Number(req.body?.maxZoom || 12)));
     const datasetId = `${sanitizeId(rawName)}-${Date.now().toString(36)}`;
 
-    // Archive raw DEM locally for offline reproducibility
-    fs.writeFileSync(path.join(GEODATA_DIRS.dem, `${datasetId}.tif`), req.file.buffer);
+    // Archive raw DEM locally for offline reproducibility without duplicating in RAM
+    fs.copyFileSync(req.file.path, path.join(GEODATA_DIRS.dem, `${datasetId}.tif`));
+    const buf = fs.readFileSync(req.file.path);
 
     const compiled = await compileDemToQuantizedMesh({
       datasetId,
@@ -98,13 +120,15 @@ app.post('/api/terrain/process-geotiff', upload.single('file'), async (req, res)
       license: String(req.body?.license || 'Open DEM License'),
       outputRootDir: GEODATA_DIRS.terrain,
       maxZoom,
-      rawTiffBuffer: req.file.buffer,
+      rawTiffBuffer: buf,
     });
 
     res.json(compiled);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Terrain compilation failed.';
     res.status(500).json({ error: message });
+  } finally {
+    safeUnlink(req.file?.path);
   }
 });
 
@@ -408,7 +432,7 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
     const datasetId = `${sanitizeId(baseName)}-${Date.now().toString(36)}`;
 
     if (ext === '.dxf') {
-      const text = req.file.buffer.toString('utf-8');
+      const text = fs.readFileSync(req.file.path, 'utf-8');
       const { geojson, usedCrs } = parseDxfToGeoJson(text, sourceCrs);
       if (geojson.features.length === 0) {
         res.status(400).json({ error: 'No valid geographic entities found in DXF for the specified CRS.' });
@@ -416,7 +440,7 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
       }
       const outDir = path.join(GEODATA_DIRS.vectors, datasetId);
       fs.mkdirSync(outDir, { recursive: true });
-      fs.writeFileSync(path.join(outDir, 'source.dxf'), req.file.buffer);
+      fs.copyFileSync(req.file.path, path.join(outDir, 'source.dxf'));
       fs.writeFileSync(path.join(outDir, 'data.geojson'), JSON.stringify(geojson));
       const record = {
         id: datasetId,
@@ -428,6 +452,7 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
         license,
         url: `/api/local/vectors/${datasetId}/data.geojson`,
         sourceCrs: usedCrs,
+        featureCount: geojson.features.length,
         createdAt: new Date().toISOString(),
       };
       saveLocalDatasetMeta(record);
@@ -436,7 +461,7 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
     }
 
     if (ext === '.gpx') {
-      const text = req.file.buffer.toString('utf-8');
+      const text = fs.readFileSync(req.file.path, 'utf-8');
       const geojson = parseGpxToGeoJson(text);
       if (geojson.features.length === 0) {
         res.status(400).json({ error: 'No waypoints, tracks, or routes found in GPX file.' });
@@ -455,6 +480,7 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
         license,
         url: `/api/local/vectors/${datasetId}/data.geojson`,
         sourceCrs: 'EPSG:4326',
+        featureCount: geojson.features.length,
         createdAt: new Date().toISOString(),
       };
       saveLocalDatasetMeta(record);
@@ -463,7 +489,7 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
     }
 
     if (ext === '.csv' || ext === '.txt' || ext === '.xyz' || ext === '.wkt') {
-      const text = req.file.buffer.toString('utf-8');
+      const text = fs.readFileSync(req.file.path, 'utf-8');
       const { geojson, usedCrs } = parseSurveyTableToGeoJson(text, sourceCrs);
       if (geojson.features.length === 0) {
         res.status(400).json({ error: 'No valid coordinates or WKT geometries found in file.' });
@@ -482,6 +508,7 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
         license,
         url: `/api/local/vectors/${datasetId}/data.geojson`,
         sourceCrs: usedCrs,
+        featureCount: geojson.features.length,
         createdAt: new Date().toISOString(),
       };
       saveLocalDatasetMeta(record);
@@ -490,7 +517,8 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
     }
 
     if (ext === '.tif' || ext === '.tiff' || ext === '.geotiff') {
-      const overlay = await convertGeoTiffToMapOverlay(req.file.buffer);
+      const buf = fs.readFileSync(req.file.path);
+      const overlay = await convertGeoTiffToMapOverlay(buf);
       const outDir = path.join(GEODATA_DIRS.imagery, datasetId);
       fs.mkdirSync(outDir, { recursive: true });
       fs.writeFileSync(path.join(outDir, 'overlay.png'), overlay.pngBuffer);
@@ -513,13 +541,13 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
     }
 
     if (ext === '.geojson' || ext === '.json') {
-      const text = req.file.buffer.toString('utf-8');
+      const text = fs.readFileSync(req.file.path, 'utf-8');
       const parsed = JSON.parse(text) as Record<string, unknown>;
 
       if (parsed.asset && parsed.root) {
         const outDir = path.join(GEODATA_DIRS.tiles3d, datasetId);
         fs.mkdirSync(outDir, { recursive: true });
-        fs.writeFileSync(path.join(outDir, 'tileset.json'), req.file.buffer);
+        fs.copyFileSync(req.file.path, path.join(outDir, 'tileset.json'));
         const record = {
           id: datasetId,
           category: '3dtiles' as const,
@@ -538,7 +566,10 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
 
       const outDir = path.join(GEODATA_DIRS.vectors, datasetId);
       fs.mkdirSync(outDir, { recursive: true });
-      fs.writeFileSync(path.join(outDir, 'data.geojson'), req.file.buffer);
+      fs.copyFileSync(req.file.path, path.join(outDir, 'data.geojson'));
+      const count = Array.isArray((parsed as { features?: unknown[] }).features)
+        ? (parsed as { features: unknown[] }).features.length
+        : undefined;
       const record = {
         id: datasetId,
         category: 'vectors' as const,
@@ -548,6 +579,7 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
         attribution,
         license,
         url: `/api/local/vectors/${datasetId}/data.geojson`,
+        featureCount: count,
         createdAt: new Date().toISOString(),
       };
       saveLocalDatasetMeta(record);
@@ -559,7 +591,7 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
       const outDir = path.join(GEODATA_DIRS.vectors, datasetId);
       fs.mkdirSync(outDir, { recursive: true });
       const fileName = `data${ext}`;
-      fs.writeFileSync(path.join(outDir, fileName), req.file.buffer);
+      fs.copyFileSync(req.file.path, path.join(outDir, fileName));
       const record = {
         id: datasetId,
         category: 'vectors' as const,
@@ -580,7 +612,7 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
       const outDir = path.join(GEODATA_DIRS.tiles3d, datasetId);
       fs.mkdirSync(outDir, { recursive: true });
       const fileName = `model${ext}`;
-      fs.writeFileSync(path.join(outDir, fileName), req.file.buffer);
+      fs.copyFileSync(req.file.path, path.join(outDir, fileName));
       const record = {
         id: datasetId,
         category: '3dtiles' as const,
@@ -598,7 +630,8 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
     }
 
     if (ext === '.zip') {
-      const zip = await JSZip.loadAsync(req.file.buffer);
+      const zipBuf = fs.readFileSync(req.file.path);
+      const zip = await JSZip.loadAsync(zipBuf);
       const filenames = Object.keys(zip.files).filter((n) => !zip.files[n].dir);
 
       const tilesetEntry = filenames.find((n) => path.basename(n) === 'tileset.json');
@@ -634,7 +667,7 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
       if (hasShp) {
         const outDir = path.join(GEODATA_DIRS.vectors, datasetId);
         fs.mkdirSync(outDir, { recursive: true });
-        fs.writeFileSync(path.join(outDir, 'shapefile.zip'), req.file.buffer);
+        fs.copyFileSync(req.file.path, path.join(outDir, 'shapefile.zip'));
         const record = {
           id: datasetId,
           category: 'vectors' as const,
@@ -690,6 +723,8 @@ app.post('/api/datasets/upload', upload.single('file'), async (req, res) => {
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Dataset upload failed.';
     res.status(500).json({ error: message });
+  } finally {
+    safeUnlink(req.file?.path);
   }
 });
 
@@ -768,6 +803,24 @@ app.get('/api/geocode', async (req, res) => {
   } catch {
     res.status(502).json({ error: 'Geocoder unreachable' });
   }
+});
+
+// Guarantee JSON error responses for all /api/* routes (including Multer LIMIT_FILE_SIZE)
+app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (err instanceof multer.MulterError) {
+    const msg =
+      err.code === 'LIMIT_FILE_SIZE'
+        ? 'File exceeds maximum server upload size (1 GB).'
+        : `Upload error: ${err.message}`;
+    res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ error: msg });
+    return;
+  }
+  const message = err instanceof Error ? err.message : 'Internal API error.';
+  res.status(500).json({ error: message });
+});
+
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
 });
 
 async function startServer() {

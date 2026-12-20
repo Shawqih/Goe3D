@@ -24,6 +24,7 @@ export const GEODATA_DIRS = {
   vectors: path.join(GEODATA_ROOT, 'vectors'),
   tiles3d: path.join(GEODATA_ROOT, '3dtiles'),
   dem: path.join(GEODATA_ROOT, 'dem'),
+  tmp: path.join(GEODATA_ROOT, 'tmp'),
   cacheTerrarium: path.join(GEODATA_ROOT, 'cache', 'terrarium'),
   cacheOsm: path.join(GEODATA_ROOT, 'cache', 'osm'),
 };
