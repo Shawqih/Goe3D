@@ -7,3 +7,21 @@ coverage/
 .env*
 !.env.example
 local_geodata/
+
+# Android Studio / Gradle / Capacitor
+*.iml
+.gradle/
+/android/local.properties
+/local.properties
+/.idea/
+/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.jks
+*.keystore
+release.keystore
+android/app/build/
+android/build/

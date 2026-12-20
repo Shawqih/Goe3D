@@ -1,0 +1,270 @@
+name: GeoSurvey Android Build & Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "نوع البناء المطلوب / Build type"
+        required: true
+        type: choice
+        default: both
+        options:
+          - debug
+          - release
+          - both
+      version_name:
+        description: "إصدار التطبيق (اختياري) / Version name (e.g. 1.2.0)"
+        required: false
+        type: string
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "22"
+  JAVA_VERSION: "17"
+  CAPACITOR_VERSION: "6.2.0"
+  ANDROID_APP_NAME: "GeoSurvey"
+  ANDROID_APP_ID: "org.geosurvey.engine"
+  ANDROID_MIN_SDK: "26"
+  ANDROID_TARGET_SDK: "34"
+
+jobs:
+  build-android:
+    name: Build GeoSurvey Android (APK / AAB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Ensure Android API 34 & Build Tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      - name: Resolve build type & version metadata
+        id: meta
+        env:
+          INPUT_BUILD_TYPE: ${{ github.event.inputs.build_type }}
+          INPUT_VERSION_NAME: ${{ github.event.inputs.version_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          BUILD_TYPE="${INPUT_BUILD_TYPE:-both}"
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            BUILD_TYPE="debug"
+          fi
+
+          VERSION_NAME="${INPUT_VERSION_NAME:-1.0.0}"
+          if [ "$REF_TYPE" = "tag" ]; then
+            VERSION_NAME="${REF_NAME#v}"
+          fi
+
+          VERSION_CODE="${{ github.run_number }}"
+          echo "BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
+          echo "ANDROID_VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "ANDROID_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "build_type=$BUILD_TYPE" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Install web dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps
+          else
+            npm install --legacy-peer-deps
+          fi
+
+      - name: Type-check web codebase
+        run: npm run lint
+
+      - name: Build GeoSurvey web bundle (Vite + CesiumJS assets)
+        run: npm run build
+
+      - name: Verify CesiumJS static assets in dist/
+        run: |
+          test -f dist/index.html
+          test -d dist/cesium/Workers
+          test -d dist/cesium/Assets
+          test -d dist/cesium/Widgets
+          echo "CesiumJS static bundle verified."
+
+      - name: Ensure Capacitor CLI & Android platform
+        run: |
+          if [ ! -d node_modules/@capacitor/android ] || [ ! -d node_modules/@capacitor/cli ]; then
+            npm install --no-save --legacy-peer-deps \
+              "@capacitor/core@${CAPACITOR_VERSION}" \
+              "@capacitor/cli@${CAPACITOR_VERSION}" \
+              "@capacitor/android@${CAPACITOR_VERSION}"
+          fi
+
+          if [ ! -d android ]; then
+            npx cap add android
+          else
+            npx cap sync android
+          fi
+
+      - name: Decode release keystore from GitHub Secrets (optional)
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            KEYSTORE_PATH="$GITHUB_WORKSPACE/android/app/release.keystore"
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            echo "ENABLE_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Release signing configured from GitHub Secrets."
+          else
+            echo "ENABLE_RELEASE_SIGNING=false" >> "$GITHUB_ENV"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "No keystore secrets found — release build will be unsigned."
+          fi
+
+      - name: Configure native Android project (RTL Arabic, WebGL, SDK 26-34, permissions)
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          node scripts/configure-android.mjs
+          npx cap copy android
+          chmod +x android/gradlew
+
+      - name: Run Android unit tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Build Debug APK
+        if: env.BUILD_TYPE == 'debug' || env.BUILD_TYPE == 'both'
+        working-directory: android
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Build Release APK & App Bundle (AAB)
+        if: env.BUILD_TYPE == 'release' || env.BUILD_TYPE == 'both'
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease bundleRelease --stacktrace
+
+      - name: Collect build outputs & SHA-256 checksums
+        id: outputs
+        run: |
+          mkdir -p artifacts/debug artifacts/release
+          if [ -f android/app/build/outputs/apk/debug/app-debug.apk ]; then
+            cp android/app/build/outputs/apk/debug/app-debug.apk \
+              "artifacts/debug/GeoSurvey-v${ANDROID_VERSION_NAME}-debug.apk"
+          fi
+
+          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk \
+              "artifacts/release/GeoSurvey-v${ANDROID_VERSION_NAME}-release.apk"
+          elif [ -f android/app/build/outputs/apk/release/app-release-unsigned.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release-unsigned.apk \
+              "artifacts/release/GeoSurvey-v${ANDROID_VERSION_NAME}-release-unsigned.apk"
+          fi
+
+          if [ -f android/app/build/outputs/bundle/release/app-release.aab ]; then
+            cp android/app/build/outputs/bundle/release/app-release.aab \
+              "artifacts/release/GeoSurvey-v${ANDROID_VERSION_NAME}-release.aab"
+          fi
+
+          find artifacts -type f \( -name '*.apk' -o -name '*.aab' \) -print0 \
+            | sort -z \
+            | xargs -0 -r sha256sum > artifacts/SHA256SUMS.txt
+
+          {
+            echo "## GeoSurvey Android Build Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| App ID | \`${ANDROID_APP_ID}\` |"
+            echo "| Version | \`${ANDROID_VERSION_NAME} (${ANDROID_VERSION_CODE})\` |"
+            echo "| Min / Target SDK | \`API ${ANDROID_MIN_SDK} / API ${ANDROID_TARGET_SDK}\` |"
+            echo "| Build Type | \`${BUILD_TYPE}\` |"
+            echo "| Release Signing | \`${{ steps.signing.outputs.signed == 'true' && 'Signed (GitHub Secrets)' || 'Unsigned (add keystore secrets to sign)' }}\` |"
+            echo ""
+            echo "### Artifacts & SHA-256 Checksums"
+            echo '```'
+            cat artifacts/SHA256SUMS.txt || echo "No APK/AAB artifacts generated."
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Debug APK artifact
+        if: env.BUILD_TYPE == 'debug' || env.BUILD_TYPE == 'both'
+        uses: actions/upload-artifact@v4
+        with:
+          name: GeoSurvey-debug-apk-v${{ steps.meta.outputs.version_name }}
+          path: |
+            artifacts/debug/*.apk
+            artifacts/SHA256SUMS.txt
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload Release APK & AAB artifacts
+        if: env.BUILD_TYPE == 'release' || env.BUILD_TYPE == 'both'
+        uses: actions/upload-artifact@v4
+        with:
+          name: GeoSurvey-release-v${{ steps.meta.outputs.version_name }}
+          path: |
+            artifacts/release/*
+            artifacts/SHA256SUMS.txt
+          retention-days: 60
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v') && (env.BUILD_TYPE == 'release' || env.BUILD_TYPE == 'both')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/debug/*.apk
+            artifacts/release/*
+            artifacts/SHA256SUMS.txt
+
+      - name: Remove temporary keystore from runner
+        if: always()
+        run: rm -f "$GITHUB_WORKSPACE/android/app/release.keystore"

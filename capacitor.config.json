@@ -1,0 +1,18 @@
+{
+  "appId": "org.geosurvey.engine",
+  "appName": "GeoSurvey",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "backgroundColor": "#090C10",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#090C10",
+    "buildOptions": {
+      "releaseType": "APK"
+    }
+  }
+}
