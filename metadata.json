@@ -1,0 +1,6 @@
+{
+  "name": "GeoSurvey",
+  "description": "Independent open-source 2D/3D CesiumJS geospatial surveying, terrain processing, and local GIS mapping engine.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

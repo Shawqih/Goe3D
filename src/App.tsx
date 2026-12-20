@@ -1,0 +1,997 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Cartesian3,
+  Cesium3DTileset,
+  Math as CesiumMath,
+  Rectangle,
+  type DataSource,
+  type ImageryLayer,
+  type Viewer,
+} from 'cesium';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Compass,
+  Home,
+  Languages,
+  Minus,
+  Plus,
+  Search,
+  X,
+} from 'lucide-react';
+import { CesiumViewport } from './components/CesiumViewport.tsx';
+import { DrawerLocalStore } from './components/DrawerLocalStore.tsx';
+import { DrawerPipeline } from './components/DrawerPipeline.tsx';
+import { DrawerProviders } from './components/DrawerProviders.tsx';
+import { DrawerSurvey } from './components/DrawerSurvey.tsx';
+import { ElevationProfileChart } from './components/ElevationProfileChart.tsx';
+import { loadLocal3DDataset, loadOsmBuildingsInExtent } from './engine/providers/buildingsAnd3DTiles.ts';
+import {
+  BUILTIN_IMAGERY_PROVIDERS,
+  instantiateGeoTiffOverlayProvider,
+} from './engine/providers/imageryRegistry.ts';
+import { BUILTIN_TERRAIN_PROVIDERS } from './engine/providers/terrainRegistry.ts';
+import { loadVectorDataset } from './engine/providers/vectorLoader.ts';
+import type {
+  Active3DTilesLayer,
+  ActiveVectorLayer,
+  CompiledTerrainDataset,
+  ElevationProfilePoint,
+  ElevationProfileResult,
+  ImageryProviderConfig,
+  LiveTelemetry,
+  LocalDatasetRecord,
+  Locale,
+  MeasurementResult,
+  ProbeResult,
+  ProjectionMode,
+  SelectedFeatureInfo,
+  SurveyToolMode,
+  TerrainProviderConfig,
+  WorkspaceTab,
+} from './engine/types.ts';
+import { TRANSLATIONS } from './i18n/translations.ts';
+
+interface GeocodeItem {
+  place_id: number;
+  display_name: string;
+  lat: string;
+  lon: string;
+}
+
+export default function App() {
+  const viewerRef = useRef<Viewer | null>(null);
+  const osmDataSourceRef = useRef<DataSource | null>(null);
+  const vectorSourcesRef = useRef<Map<string, DataSource>>(new Map());
+  const geotiffOverlaysRef = useRef<
+    Map<string, { layer: ImageryLayer; bounds: [number, number, number, number] }>
+  >(new Map());
+  const tiles3dSourcesRef = useRef<
+    Map<string, { kind: 'tileset'; tileset: Cesium3DTileset } | { kind: 'model'; entityId: string }>
+  >(new Map());
+
+  const [locale, setLocale] = useState<Locale>(() => {
+    try {
+      return localStorage.getItem('geosurvey_locale') === 'en' ? 'en' : 'ar';
+    } catch {
+      return 'ar';
+    }
+  });
+  const t = TRANSLATIONS[locale];
+
+  useEffect(() => {
+    document.documentElement.dir = locale === 'ar' ? 'rtl' : 'ltr';
+    document.documentElement.lang = locale;
+    try {
+      localStorage.setItem('geosurvey_locale', locale);
+    } catch {
+      // ignore storage failure
+    }
+  }, [locale]);
+
+  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('layers');
+  const [projectionMode, setProjectionMode] = useState<ProjectionMode>('3D');
+
+  const [imageryList, setImageryList] = useState<ImageryProviderConfig[]>(BUILTIN_IMAGERY_PROVIDERS);
+  const [activeImageryId, setActiveImageryId] = useState<string>('esri-world-imagery');
+
+  const [terrainList, setTerrainList] = useState<TerrainProviderConfig[]>(BUILTIN_TERRAIN_PROVIDERS);
+  const [activeTerrainId, setActiveTerrainId] = useState<string>('terrarium-global');
+  const [compiledTerrains, setCompiledTerrains] = useState<CompiledTerrainDataset[]>([]);
+  const [localDatasets, setLocalDatasets] = useState<LocalDatasetRecord[]>([]);
+  const [gdalAvailable, setGdalAvailable] = useState(false);
+
+  const [osmLoading, setOsmLoading] = useState(false);
+  const [osmBuildingCount, setOsmBuildingCount] = useState<number | null>(null);
+  const [osmVisible, setOsmVisible] = useState(true);
+
+  const [vectorLayers, setVectorLayers] = useState<ActiveVectorLayer[]>([]);
+  const [tiles3dLayers, setTiles3dLayers] = useState<Active3DTilesLayer[]>([]);
+
+  const [surveyTool, setSurveyTool] = useState<SurveyToolMode>('none');
+  const [clearSurveySignal, setClearSurveySignal] = useState(0);
+  const [shadowsEnabled, setShadowsEnabled] = useState(false);
+  const [sunHourUtc, setSunHourUtc] = useState(14.5);
+  const [terrainExaggeration, setTerrainExaggeration] = useState(1.0);
+
+  const [probeResult, setProbeResult] = useState<ProbeResult | null>(null);
+  const [measurementResult, setMeasurementResult] = useState<MeasurementResult | null>(null);
+  const [profileResult, setProfileResult] = useState<ElevationProfileResult | null>(null);
+  const [hoveredProfilePoint, setHoveredProfilePoint] = useState<ElevationProfilePoint | null>(null);
+  const [selectedFeature, setSelectedFeature] = useState<SelectedFeatureInfo | null>(null);
+
+  const [telemetry, setTelemetry] = useState<LiveTelemetry>({
+    cursorLat: null,
+    cursorLon: null,
+    cursorElev: null,
+    camAlt: 14500,
+    camHeadingDeg: 205,
+    camPitchDeg: -32,
+    projectionLabel: 'WGS84 / EPSG:4978',
+  });
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<GeocodeItem[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [toastError, setToastError] = useState<string | null>(null);
+
+  const showError = useCallback((msg: string) => {
+    setToastError(msg);
+  }, []);
+
+  // Load backend capabilities and locally stored datasets
+  const refreshServerDatasets = useCallback(async () => {
+    try {
+      const [healthRes, dsRes] = await Promise.all([fetch('/api/health'), fetch('/api/datasets')]);
+      if (healthRes.ok) {
+        const h = (await healthRes.json()) as { gdalAvailable?: boolean };
+        setGdalAvailable(Boolean(h.gdalAvailable));
+      }
+      if (dsRes.ok) {
+        const data = (await dsRes.json()) as {
+          terrain: CompiledTerrainDataset[];
+          local: LocalDatasetRecord[];
+        };
+        setCompiledTerrains(data.terrain || []);
+        setLocalDatasets(data.local || []);
+
+        const compiledAsProviders: TerrainProviderConfig[] = (data.terrain || []).map((t) => ({
+          id: t.id,
+          name: t.name,
+          kind: 'quantized-mesh',
+          url: t.layerUrl,
+          attribution: t.attribution,
+          license: t.license,
+          bounds: t.bounds,
+          maxZoom: t.maxZoom,
+          minElevation: t.minElevation,
+          maxElevation: t.maxElevation,
+          sourceCrs: `${t.sourceCrs} → ${t.targetCrs}`,
+          reprojectionEngine: t.reprojectionEngine,
+        }));
+
+        setTerrainList([...BUILTIN_TERRAIN_PROVIDERS, ...compiledAsProviders]);
+
+        const localImageryProviders: ImageryProviderConfig[] = (data.local || [])
+          .filter((d) => d.category === 'imagery' && !d.bounds)
+          .map((d) => ({
+            id: d.id,
+            name: `${d.name} (Offline)`,
+            kind: 'local-xyz',
+            url: d.url,
+            attribution: d.attribution,
+            license: d.license,
+            maximumLevel: 19,
+          }));
+        setImageryList([...BUILTIN_IMAGERY_PROVIDERS, ...localImageryProviders]);
+      }
+    } catch {
+      // Server fetch non-fatal on startup
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshServerDatasets();
+  }, [refreshServerDatasets]);
+
+  const activeImagery = useMemo(
+    () => imageryList.find((i) => i.id === activeImageryId) || imageryList[0],
+    [imageryList, activeImageryId]
+  );
+
+  const activeTerrain = useMemo(
+    () => terrainList.find((t) => t.id === activeTerrainId) || terrainList[0],
+    [terrainList, activeTerrainId]
+  );
+
+  const handleViewerReady = useCallback((viewer: Viewer) => {
+    viewerRef.current = viewer;
+  }, []);
+
+  const flyToCoordinates = useCallback((lon: number, lat: number, height: number, pitchDeg = -35) => {
+    const viewer = viewerRef.current;
+    if (!viewer) return;
+    viewer.camera.flyTo({
+      destination: Cartesian3.fromDegrees(lon, lat, height),
+      orientation: {
+        heading: CesiumMath.toRadians(0),
+        pitch: CesiumMath.toRadians(pitchDeg),
+        roll: 0,
+      },
+      duration: 1.2,
+    });
+  }, []);
+
+  const flyToBounds = useCallback((bounds: [number, number, number, number]) => {
+    const viewer = viewerRef.current;
+    if (!viewer) return;
+    const [west, south, east, north] = bounds;
+    viewer.camera.flyTo({
+      destination: Rectangle.fromDegrees(west, south, east, north),
+      duration: 1.3,
+    });
+  }, []);
+
+  const handleResetNorth = () => {
+    const viewer = viewerRef.current;
+    if (!viewer) return;
+    viewer.camera.flyTo({
+      destination: viewer.camera.positionWC,
+      orientation: {
+        heading: 0,
+        pitch: viewer.camera.pitch,
+        roll: 0,
+      },
+      duration: 0.6,
+    });
+  };
+
+  const handleZoom = (factor: number) => {
+    const viewer = viewerRef.current;
+    if (!viewer) return;
+    const alt = viewer.camera.positionCartographic?.height || 10000;
+    const step = Math.max(50, alt * factor);
+    if (factor > 0) viewer.camera.zoomIn(step);
+    else viewer.camera.zoomOut(Math.abs(step));
+  };
+
+  const handleHome = () => {
+    flyToCoordinates(7.7491, 46.0207, 14500, -32);
+  };
+
+  const handleSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = searchQuery.trim();
+    if (!q) return;
+
+    // Support direct "lat, lon" coordinate entry
+    const coordMatch = q.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+    if (coordMatch) {
+      const lat = Number(coordMatch[1]);
+      const lon = Number(coordMatch[2]);
+      if (lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) {
+        flyToCoordinates(lon, lat, 4500, -35);
+        setSearchResults([]);
+        return;
+      }
+    }
+
+    setSearching(true);
+    try {
+      const resp = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`);
+      if (resp.ok) {
+        const items = (await resp.json()) as GeocodeItem[];
+        setSearchResults(items);
+      }
+    } catch {
+      showError('Geocoding search unavailable.');
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const handleLoadOsmBuildings = async () => {
+    const viewer = viewerRef.current;
+    if (!viewer) return;
+
+    setOsmLoading(true);
+    setToastError(null);
+    try {
+      const camRect = viewer.camera.computeViewRectangle(viewer.scene.globe.ellipsoid);
+      const centerCarto = viewer.camera.positionCartographic;
+      const centerLon = CesiumMath.toDegrees(centerCarto.longitude);
+      const centerLat = CesiumMath.toDegrees(centerCarto.latitude);
+
+      // Keep query box compact (<= 0.025 deg per axis) so Overpass responds swiftly with rich 3D footprints
+      let west = centerLon - 0.012;
+      let east = centerLon + 0.012;
+      let south = centerLat - 0.01;
+      let north = centerLat + 0.01;
+
+      if (camRect) {
+        const rw = CesiumMath.toDegrees(camRect.west);
+        const re = CesiumMath.toDegrees(camRect.east);
+        const rs = CesiumMath.toDegrees(camRect.south);
+        const rn = CesiumMath.toDegrees(camRect.north);
+        const midLon = (rw + re) * 0.5;
+        const midLat = (rs + rn) * 0.5;
+        const halfLon = Math.min(0.015, Math.max(0.006, (re - rw) * 0.35));
+        const halfLat = Math.min(0.015, Math.max(0.006, (rn - rs) * 0.35));
+        west = midLon - halfLon;
+        east = midLon + halfLon;
+        south = midLat - halfLat;
+        north = midLat + halfLat;
+      }
+
+      if (osmDataSourceRef.current) {
+        viewer.dataSources.remove(osmDataSourceRef.current, true);
+        osmDataSourceRef.current = null;
+      }
+
+      const result = await loadOsmBuildingsInExtent(viewer, { west, south, east, north });
+      await viewer.dataSources.add(result.dataSource);
+      osmDataSourceRef.current = result.dataSource;
+      setOsmBuildingCount(result.buildingCount);
+      setOsmVisible(true);
+
+      if (result.buildingCount === 0) {
+        showError(t.noOsmFound);
+      }
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'Failed to load OSM 3D buildings.');
+    } finally {
+      setOsmLoading(false);
+    }
+  };
+
+  const handleToggleOsmBuildings = () => {
+    if (!osmDataSourceRef.current) return;
+    const next = !osmVisible;
+    osmDataSourceRef.current.show = next;
+    setOsmVisible(next);
+  };
+
+  const handleClearOsmBuildings = () => {
+    const viewer = viewerRef.current;
+    if (viewer && osmDataSourceRef.current) {
+      viewer.dataSources.remove(osmDataSourceRef.current, true);
+    }
+    osmDataSourceRef.current = null;
+    setOsmBuildingCount(null);
+  };
+
+  const handleMountLocalDataset = async (record: LocalDatasetRecord) => {
+    const viewer = viewerRef.current;
+    if (!viewer) return;
+
+    try {
+      if (record.category === 'imagery') {
+        if (record.bounds) {
+          if (geotiffOverlaysRef.current.has(record.id)) {
+            flyToBounds(record.bounds);
+            setActiveTab('layers');
+            return;
+          }
+          const provider = await instantiateGeoTiffOverlayProvider(
+            record.url,
+            record.bounds,
+            record.attribution
+          );
+          const layer = viewer.imageryLayers.addImageryProvider(provider);
+          geotiffOverlaysRef.current.set(record.id, { layer, bounds: record.bounds });
+          setVectorLayers((prev) => [
+            ...prev,
+            {
+              id: record.id,
+              name: record.name,
+              format: record.format,
+              featureCount: 1,
+              visible: true,
+              attribution: record.attribution,
+              license: record.license,
+            },
+          ]);
+          flyToBounds(record.bounds);
+          setActiveTab('layers');
+          return;
+        }
+        setActiveImageryId(record.id);
+        setActiveTab('layers');
+        return;
+      }
+
+      if (record.category === '3dtiles') {
+        if (tiles3dSourcesRef.current.has(record.id)) {
+          const existing = tiles3dSourcesRef.current.get(record.id)!;
+          if (existing.kind === 'tileset') await viewer.flyTo(existing.tileset);
+          return;
+        }
+        const loaded = await loadLocal3DDataset(viewer, record.url, record.format);
+        tiles3dSourcesRef.current.set(record.id, loaded);
+        setTiles3dLayers((prev) => [
+          ...prev,
+          {
+            id: record.id,
+            name: record.name,
+            format: record.format,
+            visible: true,
+            attribution: record.attribution,
+            license: record.license,
+          },
+        ]);
+        setActiveTab('layers');
+        return;
+      }
+
+      if (record.category === 'vectors') {
+        if (vectorSourcesRef.current.has(record.id)) {
+          await viewer.flyTo(vectorSourcesRef.current.get(record.id)!);
+          return;
+        }
+        const res = await loadVectorDataset(viewer, record.url, record.format, record.name);
+        vectorSourcesRef.current.set(record.id, res.dataSource);
+        setVectorLayers((prev) => [
+          ...prev,
+          {
+            id: record.id,
+            name: record.name,
+            format: record.format,
+            featureCount: res.featureCount,
+            visible: true,
+            attribution: record.attribution,
+            license: record.license,
+          },
+        ]);
+        setActiveTab('layers');
+      }
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'Failed to mount local dataset.');
+    }
+  };
+
+  const handleDeleteLocalDataset = async (record: LocalDatasetRecord) => {
+    const viewer = viewerRef.current;
+    if (viewer) {
+      if (geotiffOverlaysRef.current.has(record.id)) {
+        const entry = geotiffOverlaysRef.current.get(record.id)!;
+        viewer.imageryLayers.remove(entry.layer, true);
+        geotiffOverlaysRef.current.delete(record.id);
+        setVectorLayers((prev) => prev.filter((l) => l.id !== record.id));
+      }
+      if (vectorSourcesRef.current.has(record.id)) {
+        viewer.dataSources.remove(vectorSourcesRef.current.get(record.id)!, true);
+        vectorSourcesRef.current.delete(record.id);
+        setVectorLayers((prev) => prev.filter((l) => l.id !== record.id));
+      }
+      if (tiles3dSourcesRef.current.has(record.id)) {
+        const item = tiles3dSourcesRef.current.get(record.id)!;
+        if (item.kind === 'tileset') viewer.scene.primitives.remove(item.tileset);
+        else viewer.entities.removeById(item.entityId);
+        tiles3dSourcesRef.current.delete(record.id);
+        setTiles3dLayers((prev) => prev.filter((l) => l.id !== record.id));
+      }
+    }
+    await fetch(`/api/datasets/${record.category}/${record.id}`, { method: 'DELETE' });
+    await refreshServerDatasets();
+  };
+
+  const handleDeleteTerrain = async (id: string) => {
+    if (activeTerrainId === id) {
+      setActiveTerrainId('terrarium-global');
+    }
+    await fetch(`/api/datasets/terrain/${id}`, { method: 'DELETE' });
+    await refreshServerDatasets();
+  };
+
+  const openWorkspaceTab = (tab: WorkspaceTab) => {
+    setActiveTab(tab);
+    setDrawerOpen(true);
+  };
+
+  return (
+    <div className="flex flex-col w-screen h-screen bg-[#090C10] text-slate-100 overflow-hidden">
+      {/* Top Bar Contract: Brand wordmark — 4 concise single-line nav links — 1 primary CTA */}
+      <header className="h-12 shrink-0 flex items-center justify-between gap-8 px-5 border-b border-slate-800 bg-[#0B0F15] z-30">
+        <a
+          href="#top"
+          onClick={(e) => {
+            e.preventDefault();
+            handleHome();
+          }}
+          className="text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+        >
+          GeoSurvey
+        </a>
+
+        <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
+          {(
+            [
+              { id: 'layers', label: t.navProviders },
+              { id: 'survey', label: t.navSurvey },
+              { id: 'pipeline', label: t.navPipeline },
+              { id: 'local', label: t.navLocal },
+            ] as Array<{ id: WorkspaceTab; label: string }>
+          ).map((nav) => {
+            const active = drawerOpen && activeTab === nav.id;
+            return (
+              <button
+                key={nav.id}
+                type="button"
+                onClick={() => openWorkspaceTab(nav.id)}
+                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  active
+                    ? 'border-cyan-400 text-white'
+                    : 'border-transparent text-slate-400 hover:text-slate-100'
+                }`}
+              >
+                {nav.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={() => openWorkspaceTab('local')}
+            className="bg-cyan-600 hover:bg-cyan-500 px-4 py-1.5 text-xs font-medium text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            {t.importDatasetCta}
+          </button>
+        </div>
+      </header>
+
+      {/* Main Split Workspace */}
+      <div className="relative flex-1 flex min-h-0">
+        {/* Collapsible Precision Drawer */}
+        {drawerOpen && (
+          <aside className="w-[360px] shrink-0 h-full border-e border-slate-800 bg-[#11161E] flex flex-col z-20">
+            <div className="grid grid-cols-4 border-b border-slate-800 bg-[#0D1219] shrink-0">
+              {(
+                [
+                  { id: 'layers', label: t.tabLayers },
+                  { id: 'survey', label: t.tabSurvey },
+                  { id: 'pipeline', label: t.tabPipeline },
+                  { id: 'local', label: t.tabLocal },
+                ] as Array<{ id: WorkspaceTab; label: string }>
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+                    activeTab === tab.id
+                      ? 'border-cyan-400 text-white bg-[#11161E]'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex-1 overflow-y-auto geosurvey-scroll p-4">
+              {activeTab === 'layers' && (
+                <DrawerProviders
+                  t={t}
+                  imageryList={imageryList}
+                  activeImageryId={activeImageryId}
+                  onSelectImagery={setActiveImageryId}
+                  onAddImagery={(cfg) => {
+                    setImageryList((prev) => [...prev, cfg]);
+                    setActiveImageryId(cfg.id);
+                  }}
+                  terrainList={terrainList}
+                  activeTerrainId={activeTerrainId}
+                  onSelectTerrain={setActiveTerrainId}
+                  onAddTerrain={(cfg) => {
+                    setTerrainList((prev) => [...prev, cfg]);
+                    setActiveTerrainId(cfg.id);
+                  }}
+                  onFlyToBounds={flyToBounds}
+                  osmLoading={osmLoading}
+                  osmBuildingCount={osmBuildingCount}
+                  osmVisible={osmVisible}
+                  onLoadOsmBuildings={handleLoadOsmBuildings}
+                  onToggleOsmBuildings={handleToggleOsmBuildings}
+                  onClearOsmBuildings={handleClearOsmBuildings}
+                  onFlyToPreset={flyToCoordinates}
+                  vectorLayers={vectorLayers}
+                  onToggleVectorLayer={(id) => {
+                    const overlay = geotiffOverlaysRef.current.get(id);
+                    if (overlay) {
+                      overlay.layer.show = !overlay.layer.show;
+                      setVectorLayers((prev) =>
+                        prev.map((l) => (l.id === id ? { ...l, visible: overlay.layer.show } : l))
+                      );
+                      return;
+                    }
+                    const ds = vectorSourcesRef.current.get(id);
+                    if (!ds) return;
+                    ds.show = !ds.show;
+                    setVectorLayers((prev) =>
+                      prev.map((l) => (l.id === id ? { ...l, visible: ds.show } : l))
+                    );
+                  }}
+                  onFlyToVectorLayer={(id) => {
+                    const overlay = geotiffOverlaysRef.current.get(id);
+                    if (overlay) {
+                      flyToBounds(overlay.bounds);
+                      return;
+                    }
+                    const ds = vectorSourcesRef.current.get(id);
+                    if (ds && viewerRef.current) viewerRef.current.flyTo(ds);
+                  }}
+                  onRemoveVectorLayer={(id) => {
+                    const overlay = geotiffOverlaysRef.current.get(id);
+                    if (overlay && viewerRef.current) {
+                      viewerRef.current.imageryLayers.remove(overlay.layer, true);
+                      geotiffOverlaysRef.current.delete(id);
+                      setVectorLayers((prev) => prev.filter((l) => l.id !== id));
+                      return;
+                    }
+                    const ds = vectorSourcesRef.current.get(id);
+                    if (ds && viewerRef.current) viewerRef.current.dataSources.remove(ds, true);
+                    vectorSourcesRef.current.delete(id);
+                    setVectorLayers((prev) => prev.filter((l) => l.id !== id));
+                  }}
+                  tiles3dLayers={tiles3dLayers}
+                  onToggle3DTilesLayer={(id) => {
+                    const item = tiles3dSourcesRef.current.get(id);
+                    if (!item || !viewerRef.current) return;
+                    let visible = true;
+                    if (item.kind === 'tileset') {
+                      item.tileset.show = !item.tileset.show;
+                      visible = item.tileset.show;
+                    } else {
+                      const ent = viewerRef.current.entities.getById(item.entityId);
+                      if (ent) {
+                        ent.show = !ent.show;
+                        visible = ent.show;
+                      }
+                    }
+                    setTiles3dLayers((prev) =>
+                      prev.map((l) => (l.id === id ? { ...l, visible } : l))
+                    );
+                  }}
+                  onFlyTo3DTilesLayer={(id) => {
+                    const item = tiles3dSourcesRef.current.get(id);
+                    if (!item || !viewerRef.current) return;
+                    if (item.kind === 'tileset') viewerRef.current.flyTo(item.tileset);
+                    else {
+                      const ent = viewerRef.current.entities.getById(item.entityId);
+                      if (ent) viewerRef.current.flyTo(ent);
+                    }
+                  }}
+                  onRemove3DTilesLayer={(id) => {
+                    const item = tiles3dSourcesRef.current.get(id);
+                    if (item && viewerRef.current) {
+                      if (item.kind === 'tileset') viewerRef.current.scene.primitives.remove(item.tileset);
+                      else viewerRef.current.entities.removeById(item.entityId);
+                    }
+                    tiles3dSourcesRef.current.delete(id);
+                    setTiles3dLayers((prev) => prev.filter((l) => l.id !== id));
+                  }}
+                />
+              )}
+
+              {activeTab === 'survey' && (
+                <DrawerSurvey
+                  t={t}
+                  surveyTool={surveyTool}
+                  onSelectTool={(toolMode) => {
+                    setSurveyTool(toolMode);
+                    setProbeResult(null);
+                    setMeasurementResult(null);
+                    setProfileResult(null);
+                  }}
+                  onClearSurvey={() => {
+                    setClearSurveySignal((s) => s + 1);
+                    setProbeResult(null);
+                    setMeasurementResult(null);
+                    setProfileResult(null);
+                    setHoveredProfilePoint(null);
+                  }}
+                  probeResult={probeResult}
+                  measurementResult={measurementResult}
+                  shadowsEnabled={shadowsEnabled}
+                  onToggleShadows={() => setShadowsEnabled((s) => !s)}
+                  sunHourUtc={sunHourUtc}
+                  onChangeSunHour={setSunHourUtc}
+                  terrainExaggeration={terrainExaggeration}
+                  onChangeExaggeration={setTerrainExaggeration}
+                />
+              )}
+
+              {activeTab === 'pipeline' && (
+                <DrawerPipeline
+                  t={t}
+                  compiledTerrains={compiledTerrains}
+                  activeTerrainId={activeTerrainId}
+                  gdalAvailable={gdalAvailable}
+                  onCompiled={async (ds) => {
+                    await refreshServerDatasets();
+                    setActiveTerrainId(ds.id);
+                    flyToBounds(ds.bounds);
+                  }}
+                  onActivateTerrain={(id, bounds) => {
+                    setActiveTerrainId(id);
+                    if (bounds) flyToBounds(bounds);
+                  }}
+                  onDeleteTerrain={handleDeleteTerrain}
+                />
+              )}
+
+              {activeTab === 'local' && (
+                <DrawerLocalStore
+                  t={t}
+                  datasets={localDatasets}
+                  onUploaded={async (rec) => {
+                    await refreshServerDatasets();
+                    await handleMountLocalDataset(rec);
+                  }}
+                  onLoadDataset={handleMountLocalDataset}
+                  onDeleteDataset={handleDeleteLocalDataset}
+                />
+              )}
+            </div>
+          </aside>
+        )}
+
+        {/* Main CesiumJS 2D/3D Globe Stage */}
+        <main className="relative flex-1 min-w-0 min-h-0 overflow-hidden">
+          <CesiumViewport
+            t={t}
+            projectionMode={projectionMode}
+            activeImagery={activeImagery}
+            activeTerrain={activeTerrain}
+            shadowsEnabled={shadowsEnabled}
+            sunHourUtc={sunHourUtc}
+            terrainExaggeration={terrainExaggeration}
+            surveyTool={surveyTool}
+            clearSurveySignal={clearSurveySignal}
+            hoveredProfilePoint={hoveredProfilePoint}
+            onViewerReady={handleViewerReady}
+            onTelemetryChange={setTelemetry}
+            onProbeResult={setProbeResult}
+            onMeasurementResult={setMeasurementResult}
+            onProfileResult={setProfileResult}
+            onFeatureSelected={setSelectedFeature}
+            onError={showError}
+          />
+
+          {/* Drawer Collapse Toggle */}
+          <button
+            type="button"
+            onClick={() => setDrawerOpen((o) => !o)}
+            className="absolute top-3 start-3 z-20 flex items-center justify-center w-8 h-8 border border-slate-700/80 bg-[#0B0F15]/85 backdrop-blur-md text-slate-200 hover:text-white hover:border-slate-500 transition-colors"
+            aria-label={drawerOpen ? t.collapseDrawer : t.expandDrawer}
+          >
+            {locale === 'ar' ? (
+              drawerOpen ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />
+            ) : drawerOpen ? (
+              <ChevronLeft className="w-4 h-4" />
+            ) : (
+              <ChevronRight className="w-4 h-4" />
+            )}
+          </button>
+
+          {/* Floating Geospatial & Language Controls */}
+          <div className="absolute top-3 end-3 z-20 flex flex-wrap items-center justify-end gap-2 pointer-events-none">
+            {/* Location Geocoder (Nominatim OSM - Zero API Key) */}
+            <div className="relative pointer-events-auto">
+              <form onSubmit={handleSearch} className="flex items-center border border-slate-700/80 bg-[#0B0F15]/90 backdrop-blur-md">
+                <Search className="w-3.5 h-3.5 text-slate-400 ms-2.5 shrink-0" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={t.searchPlaceholder}
+                  className="w-48 sm:w-56 bg-transparent px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setSearchResults([]);
+                    }}
+                    className="pe-2 text-slate-500 hover:text-slate-200"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </form>
+
+              {(searching || searchResults.length > 0) && (
+                <div className="absolute end-0 mt-1 w-72 border border-slate-700 bg-[#0D1219]/95 backdrop-blur-md shadow-xl divide-y divide-slate-800 max-h-64 overflow-y-auto">
+                  {searching && <div className="px-3 py-2 text-xs text-slate-400">{t.searchingOsm}</div>}
+                  {searchResults.map((item) => (
+                    <button
+                      key={item.place_id}
+                      type="button"
+                      onClick={() => {
+                        flyToCoordinates(Number(item.lon), Number(item.lat), 3200, -34);
+                        setSearchResults([]);
+                      }}
+                      className="w-full text-start px-3 py-2 text-xs text-slate-200 hover:bg-slate-800/70 transition-colors"
+                    >
+                      <div className="truncate font-medium">{item.display_name.split(',')[0]}</div>
+                      <div className="truncate text-[11px] text-slate-500">{item.display_name}</div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* 3D / 2D / 2.5D Projection Mode Switcher */}
+            <div className="pointer-events-auto flex items-center border border-slate-700/80 bg-[#0B0F15]/90 backdrop-blur-md p-0.5">
+              {(
+                [
+                  { id: '3D', label: t.mode3D },
+                  { id: '2D', label: t.mode2D },
+                  { id: 'COLUMBUS', label: t.mode25D },
+                ] as Array<{ id: ProjectionMode; label: string }>
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setProjectionMode(m.id)}
+                  className={`px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    projectionMode === m.id
+                      ? 'bg-cyan-600 text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Camera Navigation Buttons */}
+            <div className="pointer-events-auto flex items-center border border-slate-700/80 bg-[#0B0F15]/90 backdrop-blur-md divide-x rtl:divide-x-reverse divide-slate-800">
+              <button
+                type="button"
+                onClick={handleResetNorth}
+                className="p-1.5 text-slate-300 hover:text-white hover:bg-slate-800/60"
+                title={t.alignNorth}
+              >
+                <Compass className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => handleZoom(0.4)}
+                className="p-1.5 text-slate-300 hover:text-white hover:bg-slate-800/60"
+                title={t.zoomIn}
+              >
+                <Plus className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => handleZoom(-0.5)}
+                className="p-1.5 text-slate-300 hover:text-white hover:bg-slate-800/60"
+                title={t.zoomOut}
+              >
+                <Minus className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={handleHome}
+                className="p-1.5 text-slate-300 hover:text-white hover:bg-slate-800/60"
+                title={t.homeExtent}
+              >
+                <Home className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Language Switcher (AR / EN) */}
+            <button
+              type="button"
+              onClick={() => setLocale((prev) => (prev === 'ar' ? 'en' : 'ar'))}
+              className="pointer-events-auto flex items-center gap-1.5 border border-slate-700/80 bg-[#0B0F15]/90 backdrop-blur-md px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:text-white hover:border-cyan-500/60 transition-colors"
+              title="Switch Language / تبديل اللغة"
+            >
+              <Languages className="w-3.5 h-3.5 text-cyan-400" />
+              <span>{locale === 'ar' ? 'EN' : 'عربي'}</span>
+            </button>
+          </div>
+
+          {/* Selected Feature Attribute Inspector */}
+          {selectedFeature && (
+            <div className="absolute bottom-14 end-3 z-20 w-80 border border-slate-700/80 bg-[#0D1219]/95 backdrop-blur-md p-3 shadow-2xl">
+              <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2 mb-2">
+                <span className="text-xs font-semibold text-white truncate">{selectedFeature.title}</span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedFeature(null)}
+                  className="text-slate-400 hover:text-white"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="space-y-1.5 max-h-52 overflow-y-auto geosurvey-scroll">
+                {Object.entries(selectedFeature.properties).map(([k, v]) => (
+                  <div key={k} className="flex items-start justify-between gap-3 text-[11px]">
+                    <span className="text-slate-400 shrink-0">{k}</span>
+                    <span className="font-mono text-slate-200 text-end break-all ltr-nums">
+                      {v === null ? '—' : String(v)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Error Toast */}
+          {toastError && (
+            <div className="absolute top-14 end-3 z-30 max-w-sm border border-rose-500/50 bg-[#1A1014]/95 px-3 py-2 text-xs text-rose-200 flex items-start justify-between gap-3">
+              <span>{toastError}</span>
+              <button type="button" onClick={() => setToastError(null)} className="text-rose-300 hover:text-white">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Interactive Elevation Profile Tray */}
+          {profileResult && (
+            <div className="absolute bottom-12 start-3 end-3 z-20 pointer-events-none">
+              <ElevationProfileChart
+                t={t}
+                profile={profileResult}
+                onHoverPoint={setHoveredProfilePoint}
+                onClose={() => {
+                  setProfileResult(null);
+                  setHoveredProfilePoint(null);
+                }}
+              />
+            </div>
+          )}
+
+          {/* Bottom Precision Telemetry Strip */}
+          <footer className="absolute bottom-0 inset-x-0 h-8 z-10 border-t border-slate-800/90 bg-[#090C10]/90 backdrop-blur-md px-4 flex items-center justify-between gap-4 text-[11px] text-slate-400">
+            <div className="flex items-center gap-4 overflow-hidden whitespace-nowrap tabular-nums">
+              <span>
+                {t.latLabel}{' '}
+                <strong className="font-mono text-slate-100 font-medium ltr-nums">
+                  {telemetry.cursorLat !== null ? `${telemetry.cursorLat.toFixed(5)}°` : '—'}
+                </strong>
+              </span>
+              <span>
+                {t.lonLabel}{' '}
+                <strong className="font-mono text-slate-100 font-medium ltr-nums">
+                  {telemetry.cursorLon !== null ? `${telemetry.cursorLon.toFixed(5)}°` : '—'}
+                </strong>
+              </span>
+              <span>
+                {t.elevLabel}{' '}
+                <strong className="font-mono text-cyan-400 font-medium ltr-nums">
+                  {telemetry.cursorElev !== null ? `${telemetry.cursorElev} m` : '—'}
+                </strong>
+              </span>
+              <span className="hidden sm:inline">
+                {t.altLabel}{' '}
+                <strong className="font-mono text-slate-200 font-medium ltr-nums">
+                  {telemetry.camAlt >= 1000
+                    ? `${(telemetry.camAlt / 1000).toFixed(2)} km`
+                    : `${telemetry.camAlt} m`}
+                </strong>
+              </span>
+              <span className="hidden md:inline font-mono ltr-nums">
+                {t.hdgLabel} {telemetry.camHeadingDeg}° · {t.pitchLabel} {telemetry.camPitchDeg}°
+              </span>
+            </div>
+
+            <div className="flex items-center gap-3 shrink-0 truncate max-w-[45%]">
+              <span className="text-slate-300 hidden lg:inline font-mono ltr-nums">{telemetry.projectionLabel}</span>
+              <span aria-hidden="true" className="hidden lg:inline text-slate-600">·</span>
+              <span className="truncate text-slate-500 ltr-nums" title={`${activeImagery.attribution} | ${activeTerrain.attribution}`}>
+                {activeImagery.attribution}
+              </span>
+            </div>
+          </footer>
+        </main>
+      </div>
+    </div>
+  );
+}

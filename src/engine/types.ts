@@ -1,0 +1,151 @@
+export type Locale = 'en' | 'ar';
+
+export type ProjectionMode = '3D' | '2D' | 'COLUMBUS';
+
+export type WorkspaceTab = 'layers' | 'survey' | 'pipeline' | 'local';
+
+export type SurveyToolMode = 'none' | 'probe' | 'distance' | 'area' | 'profile';
+
+export interface ImageryProviderConfig {
+  id: string;
+  name: string;
+  kind: 'osm' | 'xyz' | 'wms' | 'local-xyz' | 'single-tile';
+  url: string;
+  layers?: string;
+  bounds?: [number, number, number, number];
+  attribution: string;
+  license: string;
+  maximumLevel: number;
+  isBuiltin?: boolean;
+}
+
+export interface TerrainProviderConfig {
+  id: string;
+  name: string;
+  kind: 'ellipsoid' | 'terrarium' | 'quantized-mesh';
+  url?: string;
+  attribution: string;
+  license: string;
+  bounds?: [number, number, number, number];
+  maxZoom?: number;
+  minElevation?: number;
+  maxElevation?: number;
+  sourceCrs?: string;
+  reprojectionEngine?: string;
+  isBuiltin?: boolean;
+}
+
+export interface CompiledTerrainDataset {
+  id: string;
+  name: string;
+  source: string;
+  attribution: string;
+  license: string;
+  sourceCrs: string;
+  targetCrs: string;
+  reprojectionEngine: string;
+  bounds: [number, number, number, number];
+  minZoom: number;
+  maxZoom: number;
+  tileCount: number;
+  minElevation: number;
+  maxElevation: number;
+  createdAt: string;
+  layerUrl: string;
+}
+
+export interface LocalDatasetRecord {
+  id: string;
+  category: 'vectors' | '3dtiles' | 'imagery';
+  name: string;
+  format: string;
+  fileSizeBytes: number;
+  attribution: string;
+  license: string;
+  url: string;
+  bounds?: [number, number, number, number];
+  sourceCrs?: string;
+  createdAt: string;
+}
+
+export interface ActiveVectorLayer {
+  id: string;
+  name: string;
+  format: string;
+  featureCount: number;
+  visible: boolean;
+  attribution: string;
+  license: string;
+}
+
+export interface Active3DTilesLayer {
+  id: string;
+  name: string;
+  format: string;
+  visible: boolean;
+  attribution: string;
+  license: string;
+}
+
+export interface DemInspectionResult {
+  width: number;
+  height: number;
+  sourceEpsg: number;
+  sourceCrs: string;
+  wgs84Bounds: [number, number, number, number];
+  minElevation: number;
+  maxElevation: number;
+  meanElevation: number;
+  noDataValue: number | null;
+  pixelScaleMeters: number;
+  gdalAvailable: boolean;
+}
+
+export interface LiveTelemetry {
+  cursorLat: number | null;
+  cursorLon: number | null;
+  cursorElev: number | null;
+  camAlt: number;
+  camHeadingDeg: number;
+  camPitchDeg: number;
+  projectionLabel: string;
+}
+
+export interface ProbeResult {
+  lat: number;
+  lon: number;
+  elevation: number;
+  slopeDeg: number;
+  aspectDeg: number;
+}
+
+export interface MeasurementResult {
+  mode: 'distance' | 'area';
+  pointsCount: number;
+  distanceMeters: number;
+  surfaceDistanceMeters: number;
+  elevationDeltaMeters: number;
+  gradePercent: number;
+  areaSqMeters: number;
+}
+
+export interface ElevationProfilePoint {
+  distanceMeters: number;
+  lat: number;
+  lon: number;
+  elevationMeters: number;
+}
+
+export interface ElevationProfileResult {
+  totalDistanceMeters: number;
+  minElevation: number;
+  maxElevation: number;
+  ascentMeters: number;
+  descentMeters: number;
+  samples: ElevationProfilePoint[];
+}
+
+export interface SelectedFeatureInfo {
+  title: string;
+  properties: Record<string, string | number | boolean | null>;
+}
