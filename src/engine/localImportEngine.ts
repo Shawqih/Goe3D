@@ -376,19 +376,21 @@ export async function parseDxfFileStreaming(
     if (code === 0 && value === 'ENDSEC') {
       if (polyActive && polyVerts.length >= 2) {
         const pts: Array<[number, number, number]> = polyVerts.map((v) => [v.x, v.y, v.z]);
+        const resolvedColor =
+          ACI_COLORS[polyColor] || ACI_COLORS[layerColors.get(polyLayer) || 7] || '#06B6D4';
         trackCoord(pts[0][0], pts[0][1]);
         if (polyClosed && pts.length >= 3) {
           pts.push(pts[0]);
           rawFeatures.push({
             type: 'Polygon',
             coords: pts,
-            props: { entityType: 'POLYLINE', layer: polyLayer },
+            props: { entityType: 'POLYLINE', layer: polyLayer, stroke: resolvedColor },
           });
         } else {
           rawFeatures.push({
             type: 'LineString',
             coords: pts,
-            props: { entityType: 'POLYLINE', layer: polyLayer },
+            props: { entityType: 'POLYLINE', layer: polyLayer, stroke: resolvedColor },
           });
         }
         polyActive = false;

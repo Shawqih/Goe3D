@@ -35,13 +35,12 @@ import { DrawerProviders } from './components/DrawerProviders.tsx';
 import { DrawerSurvey } from './components/DrawerSurvey.tsx';
 import { ElevationProfileChart } from './components/ElevationProfileChart.tsx';
 import { checkBackendAvailable, safeFetchJson } from './engine/apiClient.ts';
+import { computeDrawnFeatureMetrics } from './engine/coordinateFormats.ts';
 import {
-  computeDrawnFeatureMetrics,
-  exportDrawnFeaturesToCsv,
-  exportDrawnFeaturesToDxf,
-  exportDrawnFeaturesToGeoJson,
-  triggerTextDownload,
-} from './engine/coordinateFormats.ts';
+  downloadExportedFeatures,
+  drawnFeaturesToExportFeatures,
+  geoJsonToExportFeatures,
+} from './engine/geoExportEngine.ts';
 import {
   deleteClientDataset,
   getClientDatasetBlob,
@@ -78,6 +77,7 @@ import type {
   DrawnFeature,
   ElevationProfilePoint,
   ElevationProfileResult,
+  ExportFormatId,
   ImageryProviderConfig,
   LiveTelemetry,
   LocalDatasetRecord,
@@ -373,30 +373,20 @@ export default function App() {
   );
 
   const handleExportDrawn = useCallback(
-    (format: 'geojson' | 'dxf' | 'csv') => {
+    async (format: ExportFormatId) => {
       if (drawnFeatures.length === 0) return;
-      const stamp = new Date().toISOString().slice(0, 10);
-      if (format === 'geojson') {
-        triggerTextDownload(
-          exportDrawnFeaturesToGeoJson(drawnFeatures),
-          `geosurvey-drawings-${stamp}.geojson`,
-          'application/geo+json'
+      try {
+        await downloadExportedFeatures(
+          drawnFeaturesToExportFeatures(drawnFeatures),
+          format,
+          'geosurvey-drawings',
+          regionalCrs
         );
-      } else if (format === 'dxf') {
-        triggerTextDownload(
-          exportDrawnFeaturesToDxf(drawnFeatures, regionalCrs),
-          `geosurvey-drawings-${stamp}.dxf`,
-          'application/dxf'
-        );
-      } else {
-        triggerTextDownload(
-          exportDrawnFeaturesToCsv(drawnFeatures, regionalCrs),
-          `geosurvey-drawings-${stamp}.csv`,
-          'text/csv;charset=utf-8'
-        );
+      } catch (err) {
+        showError(err instanceof Error ? err.message : 'Export failed.');
       }
     },
-    [drawnFeatures, regionalCrs]
+    [drawnFeatures, regionalCrs, showError]
   );
 
   const handleSampleDemElevation = useCallback(async (lat: number, lon: number): Promise<number> => {
@@ -810,6 +800,9 @@ export default function App() {
               format: record.format,
               featureCount: 1,
               visible: true,
+              opacity: 1,
+              isRasterOverlay: true,
+              canExport: false,
               attribution: record.attribution,
               license: record.license,
             },
@@ -868,6 +861,10 @@ export default function App() {
             format: record.format,
             featureCount: handle.featureCount,
             visible: true,
+            opacity: 1,
+            clampedToGround: true,
+            subLayers: handle.subLayers,
+            canExport: true,
             attribution: record.attribution,
             license: record.license,
           },
@@ -1005,6 +1002,82 @@ export default function App() {
                 return { ...l, visible: nextVisible };
               })
             );
+          }}
+          onChangeVectorOpacity={(id, opacity) => {
+            const clamped = Math.max(0, Math.min(1, opacity));
+            const overlay = geotiffOverlaysRef.current.get(id);
+            if (overlay) {
+              overlay.layer.alpha = clamped;
+              overlay.layer.show = clamped > 0;
+              setVectorLayers((prev) =>
+                prev.map((l) => (l.id === id ? { ...l, opacity: clamped, visible: clamped > 0 } : l))
+              );
+              return;
+            }
+            const handle = vectorSourcesRef.current.get(id);
+            if (handle) {
+              handle.setOpacity(clamped);
+              handle.setVisible(clamped > 0);
+            }
+            setVectorLayers((prev) =>
+              prev.map((l) => (l.id === id ? { ...l, opacity: clamped, visible: clamped > 0 } : l))
+            );
+          }}
+          onToggleSubLayer={(id, subLayerName) => {
+            const handle = vectorSourcesRef.current.get(id);
+            if (!handle) return;
+            setVectorLayers((prev) =>
+              prev.map((l) => {
+                if (l.id !== id) return l;
+                const nextSubs = (l.subLayers || []).map((s) => {
+                  if (s.name !== subLayerName) return s;
+                  const nextVis = !s.visible;
+                  handle.setSubLayerVisible(subLayerName, nextVis);
+                  return { ...s, visible: nextVis };
+                });
+                return { ...l, subLayers: nextSubs };
+              })
+            );
+          }}
+          onToggleAllSubLayers={(id, visible) => {
+            const handle = vectorSourcesRef.current.get(id);
+            if (!handle) return;
+            handle.setAllSubLayersVisible(visible);
+            setVectorLayers((prev) =>
+              prev.map((l) => {
+                if (l.id !== id) return l;
+                const nextSubs = (l.subLayers || []).map((s) => ({ ...s, visible }));
+                return { ...l, subLayers: nextSubs };
+              })
+            );
+          }}
+          onToggleVectorClamp={(id) => {
+            const handle = vectorSourcesRef.current.get(id);
+            if (!handle) return;
+            setVectorLayers((prev) =>
+              prev.map((l) => {
+                if (l.id !== id) return l;
+                const nextClamp = l.clampedToGround === false;
+                handle.setClampToGround(nextClamp);
+                return { ...l, clampedToGround: nextClamp };
+              })
+            );
+          }}
+          onExportVectorLayer={async (id, format) => {
+            const handle = vectorSourcesRef.current.get(id);
+            const meta = vectorLayers.find((l) => l.id === id);
+            if (!handle || !meta) return;
+            try {
+              const rawFc = handle.extractExportGeoJson();
+              const exportFeatures = geoJsonToExportFeatures(rawFc);
+              if (exportFeatures.length === 0) {
+                showError(t.exportEmptySubLayers);
+                return;
+              }
+              await downloadExportedFeatures(exportFeatures, format, meta.name, regionalCrs);
+            } catch (err) {
+              showError(err instanceof Error ? err.message : 'Export failed.');
+            }
           }}
           onFlyToVectorLayer={(id) => {
             const overlay = geotiffOverlaysRef.current.get(id);

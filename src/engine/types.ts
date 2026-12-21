@@ -88,15 +88,37 @@ export interface LocalDatasetRecord {
   sessionOnly?: boolean;
 }
 
+export interface LayerSubItem {
+  name: string;
+  count: number;
+  color?: string;
+  visible: boolean;
+}
+
 export interface ActiveVectorLayer {
   id: string;
   name: string;
   format: string;
   featureCount: number;
   visible: boolean;
+  opacity?: number;
+  clampedToGround?: boolean;
+  isRasterOverlay?: boolean;
+  subLayers?: LayerSubItem[];
+  canExport?: boolean;
   attribution: string;
   license: string;
 }
+
+export type ExportFormatId =
+  | 'geojson'
+  | 'dxf'
+  | 'kml'
+  | 'gpx'
+  | 'shapefile'
+  | 'wkt'
+  | 'csv'
+  | 'pnezd';
 
 export interface Active3DTilesLayer {
   id: string;

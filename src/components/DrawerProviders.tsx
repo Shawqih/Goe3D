@@ -1,8 +1,22 @@
 import { useState } from 'react';
-import { Building2, Eye, EyeOff, Globe, Layers, Mountain, Plus, Trash2 } from 'lucide-react';
+import {
+  Building2,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  Eye,
+  EyeOff,
+  Globe,
+  Layers,
+  Mountain,
+  Plus,
+  SlidersHorizontal,
+  Trash2,
+} from 'lucide-react';
 import type {
   Active3DTilesLayer,
   ActiveVectorLayer,
+  ExportFormatId,
   ImageryProviderConfig,
   TerrainProviderConfig,
 } from '../engine/types.ts';
@@ -28,6 +42,11 @@ interface DrawerProvidersProps {
   onFlyToPreset: (lon: number, lat: number, height: number, pitchDeg?: number) => void;
   vectorLayers: ActiveVectorLayer[];
   onToggleVectorLayer: (id: string) => void;
+  onChangeVectorOpacity: (id: string, opacity: number) => void;
+  onToggleSubLayer: (id: string, subLayerName: string) => void;
+  onToggleAllSubLayers: (id: string, visible: boolean) => void;
+  onToggleVectorClamp: (id: string) => void;
+  onExportVectorLayer: (id: string, format: ExportFormatId) => Promise<void> | void;
   onFlyToVectorLayer: (id: string) => void;
   onRemoveVectorLayer: (id: string) => void;
   tiles3dLayers: Active3DTilesLayer[];
@@ -56,6 +75,11 @@ export function DrawerProviders({
   onFlyToPreset,
   vectorLayers,
   onToggleVectorLayer,
+  onChangeVectorOpacity,
+  onToggleSubLayer,
+  onToggleAllSubLayers,
+  onToggleVectorClamp,
+  onExportVectorLayer,
   onFlyToVectorLayer,
   onRemoveVectorLayer,
   tiles3dLayers,
@@ -74,6 +98,34 @@ export function DrawerProviders({
   const [terName, setTerName] = useState('');
   const [terUrl, setTerUrl] = useState('');
   const [terAttr, setTerAttr] = useState('');
+
+  const [expandedLayerIds, setExpandedLayerIds] = useState<Record<string, boolean>>({});
+  const [exportingKey, setExportingKey] = useState<string | null>(null);
+
+  const toggleExpandLayer = (id: string) => {
+    setExpandedLayerIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const handleLayerExport = async (id: string, format: ExportFormatId) => {
+    const key = `${id}:${format}`;
+    setExportingKey(key);
+    try {
+      await onExportVectorLayer(id, format);
+    } finally {
+      setExportingKey(null);
+    }
+  };
+
+  const exportFormatButtons: Array<{ id: ExportFormatId; label: string; color: string }> = [
+    { id: 'geojson', label: t.exportGeoJson, color: 'text-cyan-400' },
+    { id: 'dxf', label: t.exportDxf, color: 'text-amber-400' },
+    { id: 'kml', label: t.exportKml, color: 'text-sky-400' },
+    { id: 'gpx', label: t.exportGpx, color: 'text-lime-400' },
+    { id: 'shapefile', label: t.exportShp, color: 'text-indigo-400' },
+    { id: 'wkt', label: t.exportWkt, color: 'text-fuchsia-400' },
+    { id: 'csv', label: t.exportCsv, color: 'text-emerald-400' },
+    { id: 'pnezd', label: t.exportPnezd, color: 'text-orange-400' },
+  ];
 
   const handleAddImagerySubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -464,36 +516,224 @@ export function DrawerProviders({
           </div>
         ) : (
           <div className="divide-y divide-slate-800/80 border border-slate-800 bg-[#0D1219]">
-            {vectorLayers.map((v) => (
-              <div key={v.id} className="flex items-center justify-between gap-2 px-3 py-2">
-                <button
-                  type="button"
-                  onClick={() => onFlyToVectorLayer(v.id)}
-                  className="text-start min-w-0 flex-1"
-                >
-                  <div className="text-xs font-medium text-slate-200 truncate">{v.name}</div>
-                  <div className="text-[11px] font-mono tabular-nums text-slate-500 truncate">
-                    {v.format} · {v.featureCount} {t.featuresCount}
+            {vectorLayers.map((v) => {
+              const isExpanded = Boolean(expandedLayerIds[v.id]);
+              const opacityPct = Math.round((v.opacity ?? 1) * 100);
+              const subLayers = v.subLayers || [];
+              const visibleSubCount = subLayers.filter((s) => s.visible).length;
+              const isClamped = v.clampedToGround !== false;
+
+              return (
+                <div key={v.id} className="bg-[#0D1219]">
+                  {/* Header row */}
+                  <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+                    <button
+                      type="button"
+                      onClick={() => onFlyToVectorLayer(v.id)}
+                      className="text-start min-w-0 flex-1"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-xs font-medium text-slate-100 truncate">{v.name}</span>
+                        {v.isRasterOverlay && (
+                          <span className="text-[9px] font-mono text-amber-300 border border-amber-500/40 bg-amber-500/10 px-1 py-0.5 shrink-0">
+                            {t.rasterOverlayBadge}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10px] font-mono tabular-nums text-slate-400 truncate mt-0.5 ltr-nums">
+                        {v.format}
+                        {!v.isRasterOverlay ? ` · ${v.featureCount} ${t.featuresCount}` : ''}
+                        {subLayers.length > 0 ? ` · ${visibleSubCount}/${subLayers.length} LYR` : ''}
+                        {` · ${opacityPct}%`}
+                      </div>
+                    </button>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => toggleExpandLayer(v.id)}
+                        className={`p-1.5 rounded transition-colors ${
+                          isExpanded
+                            ? 'text-cyan-300 bg-cyan-500/15'
+                            : 'text-slate-400 hover:text-cyan-300'
+                        }`}
+                        title={t.layerControlsBtn}
+                        aria-label={t.layerControlsBtn}
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onToggleVectorLayer(v.id)}
+                        className={`p-1.5 transition-colors ${
+                          v.visible ? 'text-slate-200 hover:text-white' : 'text-slate-600 hover:text-slate-300'
+                        }`}
+                        aria-label={v.visible ? 'Hide layer' : 'Show layer'}
+                      >
+                        {v.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => toggleExpandLayer(v.id)}
+                        className="p-1 text-slate-500 hover:text-slate-200"
+                        aria-label="Toggle layer details"
+                      >
+                        {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRemoveVectorLayer(v.id)}
+                        className="p-1.5 text-slate-500 hover:text-rose-400"
+                        aria-label="Remove layer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
-                </button>
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => onToggleVectorLayer(v.id)}
-                    className="p-1.5 text-slate-400 hover:text-white"
-                  >
-                    {v.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onRemoveVectorLayer(v.id)}
-                    className="p-1.5 text-slate-400 hover:text-rose-400"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+
+                  {/* Expanded controls panel */}
+                  {isExpanded && (
+                    <div className="px-3 pb-3 pt-2 border-t border-slate-800/70 bg-[#090C10] space-y-3">
+                      {/* Opacity / Transparency slider (works on GeoTIFF + all vector layers) */}
+                      <div>
+                        <div className="flex items-center justify-between text-[11px] mb-1">
+                          <span className="text-slate-300 font-medium">{t.opacityLabel}</span>
+                          <span className="font-mono tabular-nums text-cyan-400 ltr-nums">{opacityPct}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min="0"
+                          max="100"
+                          step="5"
+                          value={opacityPct}
+                          onChange={(e) => onChangeVectorOpacity(v.id, Number(e.target.value) / 100)}
+                          className="w-full accent-cyan-500"
+                        />
+                        <div className="flex items-center justify-between gap-1 mt-1">
+                          {[0, 25, 50, 75, 100].map((val) => (
+                            <button
+                              key={val}
+                              type="button"
+                              onClick={() => onChangeVectorOpacity(v.id, val / 100)}
+                              className={`flex-1 py-0.5 text-[10px] font-mono border transition-colors ${
+                                opacityPct === val
+                                  ? 'border-cyan-500/70 bg-cyan-500/15 text-cyan-300'
+                                  : 'border-slate-800 text-slate-500 hover:text-slate-200'
+                              }`}
+                            >
+                              {val}%
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Ground Clamping Toggle (Vector layers: KML, DXF, GeoJSON, SHP, GPX, CSV) */}
+                      {!v.isRasterOverlay && (
+                        <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/70">
+                          <span className="text-[11px] text-slate-300">{t.clampToGroundLabel}</span>
+                          <button
+                            type="button"
+                            onClick={() => onToggleVectorClamp(v.id)}
+                            className={`px-2 py-1 text-[10px] font-medium border transition-colors shrink-0 ${
+                              isClamped
+                                ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+                                : 'border-amber-500/50 bg-amber-500/10 text-amber-300'
+                            }`}
+                          >
+                            {isClamped ? t.clampedBadge : t.floating3DBadge}
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Internal Sub-Layers (DXF Layers, KML Folders, GIS Categories) */}
+                      {subLayers.length > 0 && (
+                        <div className="pt-2 border-t border-slate-800/70 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-medium text-slate-200">
+                              {t.subLayersTitle} ({visibleSubCount}/{subLayers.length})
+                            </span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => onToggleAllSubLayers(v.id, true)}
+                                className="px-1.5 py-0.5 text-[10px] border border-slate-700 text-emerald-300 hover:bg-emerald-500/10"
+                              >
+                                {t.showAllLayers}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onToggleAllSubLayers(v.id, false)}
+                                className="px-1.5 py-0.5 text-[10px] border border-slate-700 text-slate-400 hover:text-white hover:bg-slate-800"
+                              >
+                                {t.hideAllLayers}
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="max-h-44 overflow-y-auto geosurvey-scroll divide-y divide-slate-800/60 border border-slate-800 bg-[#0D1219]">
+                            {subLayers.map((sl) => (
+                              <button
+                                key={sl.name}
+                                type="button"
+                                onClick={() => onToggleSubLayer(v.id, sl.name)}
+                                className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-start transition-colors ${
+                                  sl.visible ? 'text-slate-100 hover:bg-slate-800/40' : 'text-slate-500 hover:bg-slate-800/20'
+                                }`}
+                              >
+                                <span className="flex items-center gap-2 min-w-0 flex-1">
+                                  <span
+                                    className="w-2.5 h-2.5 rounded-sm border border-slate-600 shrink-0"
+                                    style={{
+                                      backgroundColor: sl.visible ? sl.color || '#06B6D4' : 'transparent',
+                                    }}
+                                  />
+                                  <span className={`text-[11px] truncate ${sl.visible ? '' : 'line-through'}`}>
+                                    {sl.name}
+                                  </span>
+                                </span>
+                                <span className="flex items-center gap-1.5 shrink-0">
+                                  <span className="text-[10px] font-mono tabular-nums text-slate-500 ltr-nums">
+                                    {sl.count}
+                                  </span>
+                                  {sl.visible ? (
+                                    <Eye className="w-3 h-3 text-cyan-400" />
+                                  ) : (
+                                    <EyeOff className="w-3 h-3 text-slate-600" />
+                                  )}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Multi-Format Geospatial & Engineering Export */}
+                      {v.canExport && (
+                        <div className="pt-2 border-t border-slate-800/70 space-y-1.5">
+                          <div className="text-[11px] font-medium text-slate-200">{t.exportLayerTitle}</div>
+                          <div className="grid grid-cols-4 gap-1">
+                            {exportFormatButtons.map((btn) => {
+                              const busy = exportingKey === `${v.id}:${btn.id}`;
+                              return (
+                                <button
+                                  key={btn.id}
+                                  type="button"
+                                  disabled={busy || (subLayers.length > 0 && visibleSubCount === 0)}
+                                  onClick={() => handleLayerExport(v.id, btn.id)}
+                                  className="flex flex-col items-center justify-center gap-0.5 border border-slate-700 bg-[#0D1219] hover:border-cyan-500/60 disabled:opacity-40 py-1.5 px-1 text-[10px] font-medium text-slate-200 transition-colors"
+                                >
+                                  <Download className={`w-3 h-3 ${btn.color}`} />
+                                  <span className="ltr-nums">{busy ? '...' : btn.label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>

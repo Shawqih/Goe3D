@@ -35,6 +35,7 @@ import type {
   CutFillResult,
   DrawnCoord,
   DrawnFeature,
+  ExportFormatId,
   MeasurementResult,
   ProbeResult,
   SurveyToolMode,
@@ -68,7 +69,7 @@ interface DrawerSurveyProps {
   onDeleteDrawnFeature: (id: string) => void;
   onFlyToDrawnFeature: (feature: DrawnFeature) => void;
   onAddPointByCoords: (lat: number, lon: number, elev: number, name?: string) => void;
-  onExportDrawn: (format: 'geojson' | 'dxf' | 'csv') => void;
+  onExportDrawn: (format: ExportFormatId) => void;
   activeDemName?: string | null;
   cutFillResult?: CutFillResult | null;
   onRecalcCutFill?: (designElevation: number | null) => void;
@@ -522,31 +523,32 @@ export function DrawerSurvey({
         {featuresSectionOpen && (
           <div className="p-2.5 space-y-2.5">
             {drawnFeatures.length > 0 && (
-              <div className="grid grid-cols-3 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => onExportDrawn('geojson')}
-                  className="flex items-center justify-center gap-1 border border-slate-700 bg-[#090C10] hover:border-cyan-500/60 py-1.5 text-[11px] font-medium text-slate-200"
-                >
-                  <Download className="w-3 h-3 text-cyan-400" />
-                  <span>{t.exportGeoJson}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onExportDrawn('dxf')}
-                  className="flex items-center justify-center gap-1 border border-slate-700 bg-[#090C10] hover:border-cyan-500/60 py-1.5 text-[11px] font-medium text-slate-200"
-                >
-                  <Download className="w-3 h-3 text-amber-400" />
-                  <span>{t.exportDxf}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onExportDrawn('csv')}
-                  className="flex items-center justify-center gap-1 border border-slate-700 bg-[#090C10] hover:border-cyan-500/60 py-1.5 text-[11px] font-medium text-slate-200"
-                >
-                  <Download className="w-3 h-3 text-emerald-400" />
-                  <span>{t.exportCsv}</span>
-                </button>
+              <div className="space-y-1.5">
+                <div className="text-[10px] font-medium text-slate-400">{t.exportFormatsTitle}</div>
+                <div className="grid grid-cols-4 gap-1">
+                  {(
+                    [
+                      { id: 'geojson', label: t.exportGeoJson, color: 'text-cyan-400' },
+                      { id: 'dxf', label: t.exportDxf, color: 'text-amber-400' },
+                      { id: 'kml', label: t.exportKml, color: 'text-sky-400' },
+                      { id: 'gpx', label: t.exportGpx, color: 'text-lime-400' },
+                      { id: 'shapefile', label: t.exportShp, color: 'text-indigo-400' },
+                      { id: 'wkt', label: t.exportWkt, color: 'text-fuchsia-400' },
+                      { id: 'csv', label: t.exportCsv, color: 'text-emerald-400' },
+                      { id: 'pnezd', label: t.exportPnezd, color: 'text-orange-400' },
+                    ] as Array<{ id: ExportFormatId; label: string; color: string }>
+                  ).map((btn) => (
+                    <button
+                      key={btn.id}
+                      type="button"
+                      onClick={() => onExportDrawn(btn.id)}
+                      className="flex flex-col items-center justify-center gap-0.5 border border-slate-700 bg-[#090C10] hover:border-cyan-500/60 py-1.5 px-1 text-[10px] font-medium text-slate-200 transition-colors"
+                    >
+                      <Download className={`w-3 h-3 ${btn.color}`} />
+                      <span className="ltr-nums">{btn.label}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
 

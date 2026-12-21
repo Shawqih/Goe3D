@@ -222,6 +222,25 @@ export interface Translations {
   cutFillSamples: string;
   cutFillHint: string;
   compileOfflineDemBtn: string;
+  // Layer controls & multi-format exports
+  opacityLabel: string;
+  subLayersTitle: string;
+  showAllLayers: string;
+  hideAllLayers: string;
+  clampToGroundLabel: string;
+  clampedBadge: string;
+  floating3DBadge: string;
+  exportLayerTitle: string;
+  exportFormatsTitle: string;
+  rasterOverlayBadge: string;
+  exportKml: string;
+  exportGpx: string;
+  exportShp: string;
+  exportWkt: string;
+  exportPnezd: string;
+  exportingLabel: string;
+  exportEmptySubLayers: string;
+  layerControlsBtn: string;
 }
 
 const EN: Translations = {
@@ -438,6 +457,24 @@ const EN: Translations = {
   cutFillSamples: 'Samples',
   cutFillHint: 'Draw a polygon with Cut & Fill tool or click a saved polygon.',
   compileOfflineDemBtn: 'Build 3D Terrain On Device',
+  opacityLabel: 'Opacity',
+  subLayersTitle: 'Internal Sub-Layers',
+  showAllLayers: 'Show All',
+  hideAllLayers: 'Hide All',
+  clampToGroundLabel: 'Clamp to Ground (DEM)',
+  clampedBadge: 'Clamped',
+  floating3DBadge: '3D Height',
+  exportLayerTitle: 'Export Visible Data As',
+  exportFormatsTitle: 'Export Formats',
+  rasterOverlayBadge: 'Raster Overlay',
+  exportKml: 'KML',
+  exportGpx: 'GPX',
+  exportShp: 'SHP',
+  exportWkt: 'WKT',
+  exportPnezd: 'PNEZD',
+  exportingLabel: 'Exporting...',
+  exportEmptySubLayers: 'No visible features to export. Enable at least one sub-layer.',
+  layerControlsBtn: 'Controls',
 };
 
 const AR: Translations = {
@@ -654,6 +691,24 @@ const AR: Translations = {
   cutFillSamples: 'نقاط العينة',
   cutFillHint: 'ارسم مضلعاً بأداة الحفر والردم لحساب الكميات مباشرة من التضاريس.',
   compileOfflineDemBtn: 'بناء التضاريس ثلاثية الأبعاد على الجهاز',
+  opacityLabel: 'الشفافية',
+  subLayersTitle: 'الطبقات الداخلية للملف',
+  showAllLayers: 'إظهار الكل',
+  hideAllLayers: 'إخفاء الكل',
+  clampToGroundLabel: 'تثبيت على سطح الأرض (DEM)',
+  clampedBadge: 'مثبّت على الأرض',
+  floating3DBadge: 'ارتفاع ثلاثي الأبعاد',
+  exportLayerTitle: 'تصدير البيانات الظاهرة بصيغة',
+  exportFormatsTitle: 'صيغ التصدير العالمية والهندسية',
+  rasterOverlayBadge: 'طبقة صور / خريطة',
+  exportKml: 'KML',
+  exportGpx: 'GPX',
+  exportShp: 'SHP',
+  exportWkt: 'WKT',
+  exportPnezd: 'PNEZD',
+  exportingLabel: 'جاري التصدير...',
+  exportEmptySubLayers: 'لا توجد عناصر ظاهرة للتصدير. فعّل طبقة داخلية واحدة على الأقل.',
+  layerControlsBtn: 'تحكم',
 };
 
 export const TRANSLATIONS: Record<Locale, Translations> = {
