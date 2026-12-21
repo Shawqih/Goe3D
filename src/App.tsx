@@ -49,6 +49,18 @@ import {
   listClientDatasets,
   registerSessionObjectUrl,
 } from './engine/indexedDbStore.ts';
+import {
+  deleteLocalDem,
+  gridToCompiledDataset,
+  listLocalDems,
+  setActiveLocalDemId,
+} from './engine/localDemEngine.ts';
+import {
+  computeCogoDestination,
+  computeCutFillVolume,
+  sampleSingleElevationBound,
+  snapCoordsToDem,
+} from './engine/surveyAnalysis.ts';
 import { loadLocal3DDataset, loadOsmBuildingsInExtent } from './engine/providers/buildingsAnd3DTiles.ts';
 import {
   BUILTIN_IMAGERY_PROVIDERS,
@@ -61,6 +73,7 @@ import type {
   ActiveVectorLayer,
   CompiledTerrainDataset,
   CoordinatePointInfo,
+  CutFillResult,
   DrawnCoord,
   DrawnFeature,
   ElevationProfilePoint,
@@ -169,7 +182,9 @@ export default function App() {
   const [sunHourUtc, setSunHourUtc] = useState(14.5);
   const [terrainExaggeration, setTerrainExaggeration] = useState(1.0);
 
+  const cutFillPolygonRef = useRef<DrawnCoord[]>([]);
   const [probeResult, setProbeResult] = useState<ProbeResult | null>(null);
+  const [cutFillResult, setCutFillResult] = useState<CutFillResult | null>(null);
   const [measurementResult, setMeasurementResult] = useState<MeasurementResult | null>(null);
   const [profileResult, setProfileResult] = useState<ElevationProfileResult | null>(null);
   const [hoveredProfilePoint, setHoveredProfilePoint] = useState<ElevationProfilePoint | null>(null);
@@ -384,10 +399,106 @@ export default function App() {
     [drawnFeatures, regionalCrs]
   );
 
-  // Load backend capabilities (when reachable) and merge with client-local IndexedDB & live session datasets
+  const handleSampleDemElevation = useCallback(async (lat: number, lon: number): Promise<number> => {
+    const res = await sampleSingleElevationBound(viewerRef.current, lon, lat);
+    return res.elevation;
+  }, []);
+
+  const handleSnapAllToDem = useCallback(async () => {
+    const viewer = viewerRef.current;
+    if (!viewer || drawnFeatures.length === 0) return;
+    try {
+      const nowIso = new Date().toISOString();
+      let sourceLabel = 'Global DEM';
+      const updated: DrawnFeature[] = [];
+      for (const feat of drawnFeatures) {
+        const { coords, elevationSource } = await snapCoordsToDem(viewer, feat.coords);
+        sourceLabel = elevationSource;
+        const metrics = computeDrawnFeatureMetrics(feat.type, coords);
+        updated.push({
+          ...feat,
+          coords,
+          lengthMeters: metrics.lengthMeters,
+          areaSqMeters: metrics.areaSqMeters,
+          updatedAt: nowIso,
+        });
+      }
+      setDrawnFeatures(updated);
+      showError(`${t.snappedToDemToast} (${sourceLabel})`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'Failed to snap drawings to DEM.');
+    }
+  }, [drawnFeatures, showError, t.snappedToDemToast]);
+
+  const handleCogoStakeout = useCallback(
+    async (
+      startLat: number,
+      startLon: number,
+      bearingDeg: number,
+      distanceM: number,
+      verticalMode: 'deltaZ' | 'slopePct',
+      verticalValue: number
+    ) => {
+      const startSample = await sampleSingleElevationBound(viewerRef.current, startLon, startLat);
+      const startCoord: DrawnCoord = {
+        lat: Number(startLat.toFixed(7)),
+        lon: Number(startLon.toFixed(7)),
+        elev: startSample.elevation,
+      };
+      const endCoord = computeCogoDestination(
+        startCoord,
+        bearingDeg,
+        distanceM,
+        verticalMode,
+        verticalValue
+      );
+      handleDrawnFeatureCreate('line', [startCoord, endCoord], `COGO ${bearingDeg}° / ${distanceM}m`);
+      handleDrawnFeatureCreate('point', [endCoord], `STK-${bearingDeg}°`);
+      setCoordinatePoint({
+        lat: endCoord.lat,
+        lon: endCoord.lon,
+        elevation: endCoord.elev,
+        label: `STK ${bearingDeg}° · ${distanceM}m`,
+        elevationSource: startSample.elevationSource,
+      });
+      const viewer = viewerRef.current;
+      if (viewer) {
+        viewer.camera.flyTo({
+          destination: Cartesian3.fromDegrees(
+            endCoord.lon,
+            endCoord.lat,
+            Math.max(850, endCoord.elev + Math.max(400, distanceM * 2.5))
+          ),
+          orientation: { heading: 0, pitch: CesiumMath.toRadians(-45), roll: 0 },
+          duration: 1.0,
+        });
+      }
+    },
+    [handleDrawnFeatureCreate]
+  );
+
+  const handleComputeCutFillForFeature = useCallback(async (feat: DrawnFeature) => {
+    const viewer = viewerRef.current;
+    if (!viewer || feat.type !== 'polygon' || feat.coords.length < 3) return;
+    cutFillPolygonRef.current = feat.coords;
+    const res = await computeCutFillVolume(viewer, feat.coords, null, 18);
+    setCutFillResult(res);
+  }, []);
+
+  const handleRecalcCutFill = useCallback(async (designElevation: number | null) => {
+    const viewer = viewerRef.current;
+    if (!viewer || cutFillPolygonRef.current.length < 3) return;
+    const res = await computeCutFillVolume(viewer, cutFillPolygonRef.current, designElevation, 18);
+    setCutFillResult(res);
+  }, []);
+
+  // Load backend capabilities (when reachable) and merge with client-local IndexedDB DEMs & datasets
   const refreshServerDatasets = useCallback(async () => {
     try {
-      const clientLocal = await listClientDatasets();
+      const [clientLocal, localDems] = await Promise.all([
+        listClientDatasets(),
+        listLocalDems(),
+      ]);
       let serverTerrain: CompiledTerrainDataset[] = [];
       let serverLocal: LocalDatasetRecord[] = [];
 
@@ -420,13 +531,16 @@ export default function App() {
         b.createdAt.localeCompare(a.createdAt)
       );
 
-      setCompiledTerrains(serverTerrain);
+      const clientTerrainCompiled = localDems.map(gridToCompiledDataset);
+      const mergedTerrain = [...clientTerrainCompiled, ...serverTerrain];
+
+      setCompiledTerrains(mergedTerrain);
       setLocalDatasets(mergedLocal);
 
-      const compiledAsProviders: TerrainProviderConfig[] = serverTerrain.map((tr) => ({
+      const compiledAsProviders: TerrainProviderConfig[] = mergedTerrain.map((tr) => ({
         id: tr.id,
         name: tr.name,
-        kind: 'quantized-mesh',
+        kind: tr.isClientLocal ? 'local-dem' : 'quantized-mesh',
         url: tr.layerUrl,
         attribution: tr.attribution,
         license: tr.license,
@@ -436,6 +550,7 @@ export default function App() {
         maxElevation: tr.maxElevation,
         sourceCrs: `${tr.sourceCrs} → ${tr.targetCrs}`,
         reprojectionEngine: tr.reprojectionEngine,
+        isClientLocal: tr.isClientLocal,
       }));
       setTerrainList([...BUILTIN_TERRAIN_PROVIDERS, ...compiledAsProviders]);
 
@@ -459,6 +574,12 @@ export default function App() {
   useEffect(() => {
     refreshServerDatasets();
   }, [refreshServerDatasets]);
+
+  // Keep live bilinear DEM elevation sampler synced to the currently active terrain provider
+  useEffect(() => {
+    const active = terrainList.find((tr) => tr.id === activeTerrainId);
+    setActiveLocalDemId(active?.kind === 'local-dem' ? active.id : null);
+  }, [activeTerrainId, terrainList]);
 
   const activeImagery = useMemo(
     () => imageryList.find((i) => i.id === activeImageryId) || imageryList[0],
@@ -792,8 +913,12 @@ export default function App() {
   const handleDeleteTerrain = async (id: string) => {
     if (activeTerrainId === id) {
       setActiveTerrainId('terrarium-global');
+      setActiveLocalDemId(null);
     }
-    if (await checkBackendAvailable()) {
+    const target = compiledTerrains.find((tr) => tr.id === id);
+    if (target?.isClientLocal) {
+      await deleteLocalDem(id);
+    } else if (await checkBackendAvailable()) {
       await safeFetchJson(`/api/datasets/terrain/${id}`, { method: 'DELETE' });
     }
     await refreshServerDatasets();
@@ -965,6 +1090,8 @@ export default function App() {
           onClearSurvey={() => {
             setClearSurveySignal((s) => s + 1);
             setProbeResult(null);
+            setCutFillResult(null);
+            cutFillPolygonRef.current = [];
             setMeasurementResult(null);
             setProfileResult(null);
             setHoveredProfilePoint(null);
@@ -999,6 +1126,22 @@ export default function App() {
             collapseIfMobile();
           }}
           onExportDrawn={handleExportDrawn}
+          activeDemName={activeTerrain?.kind === 'local-dem' ? activeTerrain.name : null}
+          cutFillResult={cutFillResult}
+          onRecalcCutFill={handleRecalcCutFill}
+          onComputeCutFillForFeature={handleComputeCutFillForFeature}
+          onSnapAllToDem={handleSnapAllToDem}
+          onSampleDemElevation={handleSampleDemElevation}
+          onCogoStakeout={handleCogoStakeout}
+          lastCoordHint={
+            coordinatePoint
+              ? {
+                  lat: coordinatePoint.lat,
+                  lon: coordinatePoint.lon,
+                  elev: coordinatePoint.elevation,
+                }
+              : drawnFeatures[0]?.coords[0] || null
+          }
         />
       )}
 
@@ -1183,6 +1326,14 @@ export default function App() {
             onFinishEditMode={() => {
               setSurveyTool('none');
               setSelectedVertexIndex(null);
+            }}
+            onCutFillResult={(res, polyCoords) => {
+              cutFillPolygonRef.current = polyCoords;
+              setCutFillResult(res);
+              if (res) {
+                setActiveTab('survey');
+                setDrawerOpen(true);
+              }
             }}
             onError={showError}
           />

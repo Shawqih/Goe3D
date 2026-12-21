@@ -6,6 +6,7 @@ import {
   Color,
   CustomDataSource,
   Ellipsoid,
+  EllipsoidGeodesic,
   GeographicProjection,
   HeightReference,
   Ion,
@@ -27,14 +28,19 @@ import {
 } from '../engine/coordinateFormats.ts';
 import { instantiateImageryProvider } from '../engine/providers/imageryRegistry.ts';
 import { instantiateTerrainProvider } from '../engine/providers/terrainRegistry.ts';
+import { sampleRegisteredDemElevation } from '../engine/localDemEngine.ts';
 import {
   computeAreaSurvey,
+  computeCutFillVolume,
   computeDistanceSurvey,
+  generateGeodesicCircleCoords,
+  generateRectangleCoords,
   probeLocationTerrain,
   sampleElevationProfile,
 } from '../engine/surveyAnalysis.ts';
 import type {
   CoordinatePointInfo,
+  CutFillResult,
   DrawnCoord,
   DrawnFeature,
   ElevationProfilePoint,
@@ -81,6 +87,7 @@ interface CesiumViewportProps {
   onDrawnFeatureSelect: (id: string | null, vertexIndex?: number | null) => void;
   onDrawnFeatureDelete: (id: string) => void;
   onFinishEditMode: () => void;
+  onCutFillResult?: (result: CutFillResult | null, polygonCoords: DrawnCoord[]) => void;
   onError: (message: string) => void;
 }
 
@@ -168,6 +175,7 @@ export function CesiumViewport({
   onDrawnFeatureSelect,
   onDrawnFeatureDelete,
   onFinishEditMode,
+  onCutFillResult,
   onError,
 }: CesiumViewportProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -204,6 +212,7 @@ export function CesiumViewport({
     onDrawnFeatureCreate,
     onDrawnFeatureUpdate,
     onDrawnFeatureSelect,
+    onCutFillResult,
   });
   callbacksRef.current = {
     onTelemetryChange,
@@ -215,6 +224,7 @@ export function CesiumViewport({
     onDrawnFeatureCreate,
     onDrawnFeatureUpdate,
     onDrawnFeatureSelect,
+    onCutFillResult,
   };
 
   surveyToolRef.current = surveyTool;
@@ -236,9 +246,58 @@ export function CesiumViewport({
     const tool = surveyToolRef.current;
     if (coords.length === 0) return;
 
-    const color = Color.fromCssColorString(drawColorRef.current || '#06B6D4');
+    const color =
+      tool === 'cut-fill'
+        ? Color.fromCssColorString('#F59E0B')
+        : Color.fromCssColorString(drawColorRef.current || '#06B6D4');
     const positions = coords.map((c) => Cartesian3.fromDegrees(c.lon, c.lat, c.elev || 0));
     const hoverPos = hoverDraftCartesianRef.current;
+
+    if (tool === 'draw-circle' && coords.length === 1 && hoverPos) {
+      const center = coords[0];
+      const hoverCarto = Cartographic.fromCartesian(hoverPos, Ellipsoid.WGS84);
+      const centerCarto = Cartographic.fromDegrees(center.lon, center.lat);
+      const g = new EllipsoidGeodesic(centerCarto, hoverCarto, Ellipsoid.WGS84);
+      const radiusM = Math.max(0.5, g.surfaceDistance);
+      const ring = generateGeodesicCircleCoords(center, radiusM, 40);
+      const ringPos = ring.map((c) => Cartesian3.fromDegrees(c.lon, c.lat, c.elev || 0));
+      ds.entities.add({
+        polygon: { hierarchy: new PolygonHierarchy(ringPos), material: color.withAlpha(0.22) },
+      });
+      ds.entities.add({
+        polyline: { positions: [...ringPos, ringPos[0]], width: 3, material: color, clampToGround: true },
+      });
+      ds.entities.add({
+        polyline: { positions: [positions[0], hoverPos], width: 2, material: Color.WHITE, clampToGround: true },
+      });
+      ds.entities.add({
+        position: hoverPos,
+        label: {
+          text: `R = ${radiusM >= 1000 ? `${(radiusM / 1000).toFixed(2)} km` : `${radiusM.toFixed(1)} m`}`,
+          font: '600 11px "IBM Plex Mono", monospace',
+          fillColor: Color.WHITE,
+          showBackground: true,
+          backgroundColor: Color.fromCssColorString('#090C10').withAlpha(0.88),
+          pixelOffset: new Cartesian2(0, -18),
+          heightReference: HeightReference.CLAMP_TO_GROUND,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+      });
+      return;
+    }
+
+    if (tool === 'draw-rect' && coords.length === 1 && hoverPos) {
+      const hoverCoord = cartesianToDrawnCoord(hoverPos, coords[0].elev || 0);
+      const ring = generateRectangleCoords(coords[0], hoverCoord);
+      const ringPos = ring.map((c) => Cartesian3.fromDegrees(c.lon, c.lat, c.elev || 0));
+      ds.entities.add({
+        polygon: { hierarchy: new PolygonHierarchy(ringPos), material: color.withAlpha(0.22) },
+      });
+      ds.entities.add({
+        polyline: { positions: [...ringPos, ringPos[0]], width: 3, material: color, clampToGround: true },
+      });
+      return;
+    }
 
     for (let i = 0; i < positions.length; i++) {
       ds.entities.add({
@@ -265,13 +324,15 @@ export function CesiumViewport({
     }
 
     const previewPositions =
-      hoverPos && (tool === 'draw-line' || tool === 'draw-polygon')
+      hoverPos && (tool === 'draw-line' || tool === 'draw-polygon' || tool === 'cut-fill')
         ? [...positions, hoverPos]
         : positions;
 
+    const isClosedTool = tool === 'draw-polygon' || tool === 'cut-fill';
+
     if (previewPositions.length >= 2) {
       const linePts =
-        tool === 'draw-polygon' && previewPositions.length >= 3
+        isClosedTool && previewPositions.length >= 3
           ? [...previewPositions, previewPositions[0]]
           : previewPositions;
       ds.entities.add({
@@ -284,7 +345,7 @@ export function CesiumViewport({
       });
     }
 
-    if (tool === 'draw-polygon' && previewPositions.length >= 3) {
+    if (isClosedTool && previewPositions.length >= 3) {
       ds.entities.add({
         polygon: {
           hierarchy: new PolygonHierarchy(previewPositions),
@@ -505,6 +566,24 @@ export function CesiumViewport({
       hoverDraftCartesianRef.current = null;
       setDraftCount(0);
       redrawDraftGraphics();
+    } else if (tool === 'cut-fill' && coords.length >= 3) {
+      const polyCoords = [...coords];
+      const viewer = viewerRef.current;
+      if (viewer && !viewer.isDestroyed()) {
+        computeCutFillVolume(viewer, polyCoords, null, 18)
+          .then((res) => {
+            callbacksRef.current.onCutFillResult?.(res, polyCoords);
+          })
+          .catch(() => {
+            callbacksRef.current.onCutFillResult?.(null, polyCoords);
+          });
+      }
+      // Keep visual polygon outlined in amber inside surveyDs? Better save as Cut/Fill polygon or keep draft visible until cleared.
+      callbacksRef.current.onDrawnFeatureCreate('polygon', polyCoords);
+      draftCoordsRef.current = [];
+      hoverDraftCartesianRef.current = null;
+      setDraftCount(0);
+      redrawDraftGraphics();
     }
   }, [redrawDraftGraphics]);
 
@@ -527,7 +606,13 @@ export function CesiumViewport({
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
-      if (surveyToolRef.current === 'draw-line' || surveyToolRef.current === 'draw-polygon') {
+      if (
+        surveyToolRef.current === 'draw-line' ||
+        surveyToolRef.current === 'draw-polygon' ||
+        surveyToolRef.current === 'cut-fill' ||
+        surveyToolRef.current === 'draw-circle' ||
+        surveyToolRef.current === 'draw-rect'
+      ) {
         if (e.key === 'Enter') {
           e.preventDefault();
           commitDraft();
@@ -657,6 +742,13 @@ export function CesiumViewport({
     };
 
     const getReliableElevation = (carto: Cartographic): number => {
+      const localHit = sampleRegisteredDemElevation(
+        CesiumMath.toDegrees(carto.longitude),
+        CesiumMath.toDegrees(carto.latitude)
+      );
+      if (localHit) {
+        return Number(localHit.elevation.toFixed(2));
+      }
       const h = viewer.scene.globe.getHeight(carto);
       if (Number.isFinite(h)) return Number((h as number).toFixed(2));
       return Number.isFinite(carto.height) ? Number(carto.height.toFixed(2)) : 0;
@@ -668,7 +760,7 @@ export function CesiumViewport({
     );
     viewer.screenSpaceEventHandler.setInputAction((e: { position: Cartesian2 }) => {
       const tool = surveyToolRef.current;
-      if (tool === 'draw-line' || tool === 'draw-polygon') {
+      if (tool === 'draw-line' || tool === 'draw-polygon' || tool === 'cut-fill') {
         commitDraft();
         return;
       }
@@ -724,7 +816,14 @@ export function CesiumViewport({
       }
 
       const tool = surveyToolRef.current;
-      if ((tool === 'draw-line' || tool === 'draw-polygon') && draftCoordsRef.current.length > 0) {
+      if (
+        (tool === 'draw-line' ||
+          tool === 'draw-polygon' ||
+          tool === 'cut-fill' ||
+          tool === 'draw-circle' ||
+          tool === 'draw-rect') &&
+        draftCoordsRef.current.length > 0
+      ) {
         const pos = pickGlobeCartesian(movement.endPosition);
         if (defined(pos)) {
           hoverDraftCartesianRef.current = pos;
@@ -909,6 +1008,7 @@ export function CesiumViewport({
           elevation: res.elevation,
           slopeDeg: res.slopeDeg,
           aspectDeg: res.aspectDeg,
+          elevationSource: res.elevationSource,
         });
         return;
       }
@@ -928,13 +1028,61 @@ export function CesiumViewport({
           elevation: coord.elev,
           slopeDeg: probe.slopeDeg,
           aspectDeg: probe.aspectDeg,
+          elevationSource: probe.elevationSource,
         });
         return;
       }
 
-      // DRAW LINE / POLYGON: append vertices to active draft
-      if (tool === 'draw-line' || tool === 'draw-polygon') {
-        const coord = cartesianToDrawnCoord(cartesian, getReliableElevation(Cartographic.fromCartesian(cartesian, Ellipsoid.WGS84)));
+      // DRAW CIRCLE: 2 taps (center, then radius)
+      if (tool === 'draw-circle') {
+        const cCarto = Cartographic.fromCartesian(cartesian, Ellipsoid.WGS84);
+        const coord = cartesianToDrawnCoord(cartesian, getReliableElevation(cCarto));
+        if (draftCoordsRef.current.length === 0) {
+          draftCoordsRef.current = [coord];
+          setDraftCount(1);
+          redrawDraftGraphics();
+        } else {
+          const center = draftCoordsRef.current[0];
+          const g = new EllipsoidGeodesic(
+            Cartographic.fromDegrees(center.lon, center.lat),
+            Cartographic.fromDegrees(coord.lon, coord.lat),
+            Ellipsoid.WGS84
+          );
+          const ring = generateGeodesicCircleCoords(center, Math.max(0.5, g.surfaceDistance), 40);
+          callbacksRef.current.onDrawnFeatureCreate('polygon', ring);
+          draftCoordsRef.current = [];
+          hoverDraftCartesianRef.current = null;
+          setDraftCount(0);
+          redrawDraftGraphics();
+        }
+        return;
+      }
+
+      // DRAW RECTANGLE: 2 taps (opposite corners)
+      if (tool === 'draw-rect') {
+        const cCarto = Cartographic.fromCartesian(cartesian, Ellipsoid.WGS84);
+        const coord = cartesianToDrawnCoord(cartesian, getReliableElevation(cCarto));
+        if (draftCoordsRef.current.length === 0) {
+          draftCoordsRef.current = [coord];
+          setDraftCount(1);
+          redrawDraftGraphics();
+        } else {
+          const ring = generateRectangleCoords(draftCoordsRef.current[0], coord);
+          callbacksRef.current.onDrawnFeatureCreate('polygon', ring);
+          draftCoordsRef.current = [];
+          hoverDraftCartesianRef.current = null;
+          setDraftCount(0);
+          redrawDraftGraphics();
+        }
+        return;
+      }
+
+      // DRAW LINE / POLYGON / CUT-FILL: append vertices to active draft
+      if (tool === 'draw-line' || tool === 'draw-polygon' || tool === 'cut-fill') {
+        const coord = cartesianToDrawnCoord(
+          cartesian,
+          getReliableElevation(Cartographic.fromCartesian(cartesian, Ellipsoid.WGS84))
+        );
         draftCoordsRef.current = [...draftCoordsRef.current, coord];
         setDraftCount(draftCoordsRef.current.length);
         redrawDraftGraphics();
@@ -953,6 +1101,7 @@ export function CesiumViewport({
           elevation: res.elevation,
           slopeDeg: res.slopeDeg,
           aspectDeg: res.aspectDeg,
+          elevationSource: res.elevationSource,
         });
         return;
       }
@@ -1138,8 +1287,13 @@ export function CesiumViewport({
     selectedFeatureObj!.type !== 'point' &&
     selectedFeatureObj!.coords.length > minVertsRequired;
 
-  const isDraftTool = surveyTool === 'draw-line' || surveyTool === 'draw-polygon';
-  const minDraftReady = surveyTool === 'draw-polygon' ? 3 : 2;
+  const isDraftTool =
+    surveyTool === 'draw-line' ||
+    surveyTool === 'draw-polygon' ||
+    surveyTool === 'cut-fill';
+  const isTwoTapTool = surveyTool === 'draw-circle' || surveyTool === 'draw-rect';
+  const minDraftReady =
+    surveyTool === 'draw-polygon' || surveyTool === 'cut-fill' ? 3 : 2;
 
   return (
     <div className="absolute inset-0 bg-[#06080C]">
@@ -1149,17 +1303,41 @@ export function CesiumViewport({
       />
 
       {/* Mobile & Desktop Floating Action Bar for Active Drawing / Editing / Coords Mode */}
-      {(isDraftTool || surveyTool === 'edit' || surveyTool === 'coords') && (
+      {(isDraftTool || isTwoTapTool || surveyTool === 'edit' || surveyTool === 'coords') && (
         <div className="absolute top-14 md:top-3 left-1/2 -translate-x-1/2 z-20 max-w-[94%] flex flex-wrap items-center justify-center gap-1.5 rounded-lg md:rounded-none border border-cyan-500/50 bg-[#0B0F15]/92 backdrop-blur-md px-2.5 py-1.5 text-[11px] text-slate-100 shadow-xl">
           {surveyTool === 'coords' && (
             <span className="text-cyan-300 font-medium whitespace-nowrap">{t.tapMapToGetCoords}</span>
+          )}
+
+          {isTwoTapTool && (
+            <>
+              <span className="text-cyan-200 font-medium whitespace-nowrap">
+                {draftCount === 0
+                  ? surveyTool === 'draw-circle'
+                    ? t.tapCenterCircle
+                    : t.tapFirstCornerRect
+                  : surveyTool === 'draw-circle'
+                    ? t.tapRadiusCircle
+                    : t.tapSecondCornerRect}
+              </span>
+              {draftCount > 0 && (
+                <button
+                  type="button"
+                  onClick={cancelDraft}
+                  className="flex items-center gap-1 px-2 py-1 border border-slate-700 bg-slate-900 hover:text-rose-300 text-slate-300"
+                >
+                  <X className="w-3 h-3" />
+                  <span>{t.cancelDrawing}</span>
+                </button>
+              )}
+            </>
           )}
 
           {isDraftTool && (
             <>
               <span className="text-slate-200 font-medium whitespace-nowrap">
                 {draftCount === 0
-                  ? surveyTool === 'draw-polygon'
+                  ? surveyTool === 'draw-polygon' || surveyTool === 'cut-fill'
                     ? t.tapMapHintPoly
                     : t.tapMapHintLine
                   : `${draftCount} ${t.verticesCount}`}

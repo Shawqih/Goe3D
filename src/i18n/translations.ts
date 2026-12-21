@@ -188,6 +188,40 @@ export interface Translations {
   editHintBar: string;
   tapMapHintLine: string;
   tapMapHintPoly: string;
+  // Offline DEM, Circle, Rect, Cut-Fill, COGO
+  toolDrawCircle: string;
+  toolDrawCircleHint: string;
+  toolDrawRect: string;
+  toolDrawRectHint: string;
+  toolCutFill: string;
+  toolCutFillHint: string;
+  tapCenterCircle: string;
+  tapRadiusCircle: string;
+  tapFirstCornerRect: string;
+  tapSecondCornerRect: string;
+  snapDrawingsToDem: string;
+  snappedToDemToast: string;
+  sampleDemBtn: string;
+  demSourceLabel: string;
+  onDeviceDemBadge: string;
+  asciiDemCrsLabel: string;
+  cogoStakeoutTitle: string;
+  cogoUseLastPoint: string;
+  cogoBearingDeg: string;
+  cogoDistanceM: string;
+  cogoDeltaZM: string;
+  cogoSlopePct: string;
+  cogoPlotBtn: string;
+  cutFillTitle: string;
+  cutFillTargetElev: string;
+  cutFillSetMean: string;
+  cutFillRecalc: string;
+  cutFillCutVol: string;
+  cutFillFillVol: string;
+  cutFillNetVol: string;
+  cutFillSamples: string;
+  cutFillHint: string;
+  compileOfflineDemBtn: string;
 }
 
 const EN: Translations = {
@@ -371,6 +405,39 @@ const EN: Translations = {
   editHintBar: 'Drag vertex to move · Tap + to insert',
   tapMapHintLine: 'Tap points to draw line',
   tapMapHintPoly: 'Tap 3+ points for polygon',
+  toolDrawCircle: 'Circle / Buffer',
+  toolDrawCircleHint: 'Tap center then radius to draw a geodesic circle',
+  toolDrawRect: 'Rectangle Plot',
+  toolDrawRectHint: 'Tap 2 opposite corners for a land plot rectangle',
+  toolCutFill: 'Cut & Fill Volume',
+  toolCutFillHint: 'Draw a polygon to compute earthwork Cut/Fill volume',
+  tapCenterCircle: 'Tap circle center',
+  tapRadiusCircle: 'Tap edge to set radius',
+  tapFirstCornerRect: 'Tap first corner',
+  tapSecondCornerRect: 'Tap opposite corner',
+  snapDrawingsToDem: 'Snap Drawings to Active DEM',
+  snappedToDemToast: 'All drawn vertices snapped to DEM',
+  sampleDemBtn: 'Sample DEM',
+  demSourceLabel: 'Source',
+  onDeviceDemBadge: 'On-Device DEM',
+  asciiDemCrsLabel: 'Source CRS (ASCII .dem/.asc/.grd)',
+  cogoStakeoutTitle: 'COGO Bearing & Distance',
+  cogoUseLastPoint: 'Use Last Point',
+  cogoBearingDeg: 'Bearing (°)',
+  cogoDistanceM: 'Dist (m)',
+  cogoDeltaZM: 'ΔZ (m)',
+  cogoSlopePct: 'Slope (%)',
+  cogoPlotBtn: 'Plot Traverse Point & Line',
+  cutFillTitle: 'Earthwork Cut & Fill',
+  cutFillTargetElev: 'Design Elev (m)',
+  cutFillSetMean: 'Set Mean',
+  cutFillRecalc: 'Recalc',
+  cutFillCutVol: 'Cut Volume',
+  cutFillFillVol: 'Fill Volume',
+  cutFillNetVol: 'Net Balance',
+  cutFillSamples: 'Samples',
+  cutFillHint: 'Draw a polygon with Cut & Fill tool or click a saved polygon.',
+  compileOfflineDemBtn: 'Build 3D Terrain On Device',
 };
 
 const AR: Translations = {
@@ -554,6 +621,39 @@ const AR: Translations = {
   editHintBar: 'اسحب الرأس للتحريك · اضغط + لإضافة نقطة وسطية',
   tapMapHintLine: 'اضغط لإضافة نقاط الخط',
   tapMapHintPoly: 'اضغط 3 نقاط أو أكثر للمضلع',
+  toolDrawCircle: 'دائرة / نطاق حرم',
+  toolDrawCircleHint: 'اضغط المركز ثم المحيط لرسم دائرة جيوديسية',
+  toolDrawRect: 'مستطيل / قطعة أرض',
+  toolDrawRectHint: 'اضغط زاويتين متقابلتين لرسم قطعة أرض',
+  toolCutFill: 'حساب الحفر والردم',
+  toolCutFillHint: 'ارسم مضلعاً لحساب كميات الحفر والردم من نموذج الارتفاعات',
+  tapCenterCircle: 'اضغط مركز الدائرة',
+  tapRadiusCircle: 'اضغط لتحديد نصف القطر',
+  tapFirstCornerRect: 'اضغط الزاوية الأولى',
+  tapSecondCornerRect: 'اضغط الزاوية المقابلة',
+  snapDrawingsToDem: 'ربط الرسومات بنموذج الارتفاع النشط',
+  snappedToDemToast: 'تم تحديث منسوب جميع النقاط والرسومات من الـ DEM',
+  sampleDemBtn: 'جلب الارتفاع من DEM',
+  demSourceLabel: 'المصدر',
+  onDeviceDemBadge: 'DEM محلي على الجهاز',
+  asciiDemCrsLabel: 'نظام الإحداثيات (ملفات .dem/.asc/.grd)',
+  cogoStakeoutTitle: 'التوقيع المساحي (زاوية ومسافة COGO)',
+  cogoUseLastPoint: 'استخدام آخر نقطة',
+  cogoBearingDeg: 'الانحراف (°)',
+  cogoDistanceM: 'المسافة (م)',
+  cogoDeltaZM: 'فرق المنسوب (م)',
+  cogoSlopePct: 'الميل (%)',
+  cogoPlotBtn: 'إسقاط النقطة والخط المساحي',
+  cutFillTitle: 'حساب كميات الحفر والردم',
+  cutFillTargetElev: 'المنسوب التصميمي (م)',
+  cutFillSetMean: 'المتوسط',
+  cutFillRecalc: 'إعادة حساب',
+  cutFillCutVol: 'حجم الحفر (Cut)',
+  cutFillFillVol: 'حجم الردم (Fill)',
+  cutFillNetVol: 'الصافي (Net)',
+  cutFillSamples: 'نقاط العينة',
+  cutFillHint: 'ارسم مضلعاً بأداة الحفر والردم لحساب الكميات مباشرة من التضاريس.',
+  compileOfflineDemBtn: 'بناء التضاريس ثلاثية الأبعاد على الجهاز',
 };
 
 export const TRANSLATIONS: Record<Locale, Translations> = {

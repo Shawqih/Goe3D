@@ -7,6 +7,8 @@ import {
 } from 'cesium';
 import type { TerrainProviderConfig } from '../types.ts';
 import { TerrariumTerrainProvider } from './terrariumTerrainProvider.ts';
+import { LocalDemTerrainProvider } from './localDemTerrainProvider.ts';
+import { getLocalDemFromMemory } from '../localDemEngine.ts';
 
 export const BUILTIN_TERRAIN_PROVIDERS: TerrainProviderConfig[] = [
   {
@@ -34,6 +36,14 @@ export const BUILTIN_TERRAIN_PROVIDERS: TerrainProviderConfig[] = [
 export async function instantiateTerrainProvider(config: TerrainProviderConfig): Promise<TerrainProvider> {
   if (config.kind === 'ellipsoid') {
     return new EllipsoidTerrainProvider({ ellipsoid: Ellipsoid.WGS84 });
+  }
+
+  if (config.kind === 'local-dem') {
+    return new LocalDemTerrainProvider({
+      demId: config.id,
+      grid: getLocalDemFromMemory(config.id),
+      creditText: config.attribution,
+    });
   }
 
   if (config.kind === 'terrarium') {

@@ -152,8 +152,8 @@ export function CoordinateCard({
 
       {!collapsed && (
         <div className="p-2.5 space-y-2 max-h-[42dvh] md:max-h-[55dvh] overflow-y-auto geosurvey-scroll touch-scroll">
-          {/* Quick elevation + slope/aspect summary */}
-          <div className="flex items-center justify-between gap-2 px-2 py-1.5 bg-[#090C10] border border-slate-800/90 text-[11px] font-mono tabular-nums">
+          {/* Quick elevation + source + slope/aspect summary */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-1.5 bg-[#090C10] border border-slate-800/90 text-[11px] font-mono tabular-nums">
             <span className="text-slate-400 font-sans">
               {t.elevation}:{' '}
               <strong className="font-mono text-cyan-400 ltr-nums">{formatted.elevation} m</strong>
@@ -162,6 +162,11 @@ export function CoordinateCard({
               <span className="text-slate-300 ltr-nums">
                 {point.slopeDeg}° · {point.aspectDeg}°
               </span>
+            )}
+            {point.elevationSource && (
+              <div className="w-full text-[10px] font-sans text-emerald-300/90 truncate border-t border-slate-800/70 pt-1">
+                {t.demSourceLabel}: {point.elevationSource}
+              </div>
             )}
           </div>
 

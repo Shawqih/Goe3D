@@ -11,9 +11,12 @@ export type SurveyToolMode =
   | 'distance'
   | 'area'
   | 'profile'
+  | 'cut-fill'
   | 'draw-point'
   | 'draw-line'
   | 'draw-polygon'
+  | 'draw-circle'
+  | 'draw-rect'
   | 'edit';
 
 export interface ImageryProviderConfig {
@@ -32,7 +35,7 @@ export interface ImageryProviderConfig {
 export interface TerrainProviderConfig {
   id: string;
   name: string;
-  kind: 'ellipsoid' | 'terrarium' | 'quantized-mesh';
+  kind: 'ellipsoid' | 'terrarium' | 'quantized-mesh' | 'local-dem';
   url?: string;
   attribution: string;
   license: string;
@@ -43,6 +46,7 @@ export interface TerrainProviderConfig {
   sourceCrs?: string;
   reprojectionEngine?: string;
   isBuiltin?: boolean;
+  isClientLocal?: boolean;
 }
 
 export interface CompiledTerrainDataset {
@@ -62,6 +66,9 @@ export interface CompiledTerrainDataset {
   maxElevation: number;
   createdAt: string;
   layerUrl: string;
+  isClientLocal?: boolean;
+  gridWidth?: number;
+  gridHeight?: number;
 }
 
 export interface LocalDatasetRecord {
@@ -130,6 +137,20 @@ export interface ProbeResult {
   elevation: number;
   slopeDeg: number;
   aspectDeg: number;
+  elevationSource?: string;
+}
+
+export interface CutFillResult {
+  polygonAreaSqM: number;
+  designElevation: number;
+  minElev: number;
+  maxElev: number;
+  meanElev: number;
+  cutVolumeM3: number;
+  fillVolumeM3: number;
+  netVolumeM3: number;
+  sampleCount: number;
+  elevationSource: string;
 }
 
 export interface MeasurementResult {
@@ -140,6 +161,7 @@ export interface MeasurementResult {
   elevationDeltaMeters: number;
   gradePercent: number;
   areaSqMeters: number;
+  elevationSource?: string;
 }
 
 export interface ElevationProfilePoint {
@@ -156,6 +178,7 @@ export interface ElevationProfileResult {
   ascentMeters: number;
   descentMeters: number;
   samples: ElevationProfilePoint[];
+  elevationSource?: string;
 }
 
 export interface SelectedFeatureInfo {
@@ -194,5 +217,6 @@ export interface CoordinatePointInfo {
   aspectDeg?: number;
   label?: string;
   source?: string;
+  elevationSource?: string;
 }
 

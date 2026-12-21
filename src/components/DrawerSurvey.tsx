@@ -2,21 +2,26 @@ import { useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  Circle,
   Compass,
   Crosshair,
   Download,
   Eraser,
   Eye,
   EyeOff,
+  Layers,
   LocateFixed,
   MapPin,
   Maximize2,
   MousePointerClick,
+  Mountain,
+  Navigation,
   Pencil,
   Pentagon,
   Plus,
   Ruler,
   Spline,
+  Square,
   Sun,
   Trash2,
   TrendingUp,
@@ -27,6 +32,7 @@ import {
   formatLength,
 } from '../engine/coordinateFormats.ts';
 import type {
+  CutFillResult,
   DrawnCoord,
   DrawnFeature,
   MeasurementResult,
@@ -63,6 +69,21 @@ interface DrawerSurveyProps {
   onFlyToDrawnFeature: (feature: DrawnFeature) => void;
   onAddPointByCoords: (lat: number, lon: number, elev: number, name?: string) => void;
   onExportDrawn: (format: 'geojson' | 'dxf' | 'csv') => void;
+  activeDemName?: string | null;
+  cutFillResult?: CutFillResult | null;
+  onRecalcCutFill?: (designElevation: number | null) => void;
+  onComputeCutFillForFeature?: (feature: DrawnFeature) => void;
+  onSnapAllToDem?: () => void;
+  onSampleDemElevation?: (lat: number, lon: number) => Promise<number>;
+  onCogoStakeout?: (
+    startLat: number,
+    startLon: number,
+    bearingDeg: number,
+    distanceM: number,
+    verticalMode: 'deltaZ' | 'slopePct',
+    verticalValue: number
+  ) => void;
+  lastCoordHint?: { lat: number; lon: number; elev: number } | null;
 }
 
 const DRAW_PALETTE = [
@@ -99,15 +120,34 @@ export function DrawerSurvey({
   onFlyToDrawnFeature,
   onAddPointByCoords,
   onExportDrawn,
+  activeDemName,
+  cutFillResult,
+  onRecalcCutFill,
+  onComputeCutFillForFeature,
+  onSnapAllToDem,
+  onSampleDemElevation,
+  onCogoStakeout,
+  lastCoordHint,
 }: DrawerSurveyProps) {
   const [drawSectionOpen, setDrawSectionOpen] = useState(true);
   const [analysisSectionOpen, setAnalysisSectionOpen] = useState(true);
   const [featuresSectionOpen, setFeaturesSectionOpen] = useState(true);
   const [addByCoordOpen, setAddByCoordOpen] = useState(false);
+  const [cogoOpen, setCogoOpen] = useState(false);
   const [inputLat, setInputLat] = useState('');
   const [inputLon, setInputLon] = useState('');
-  const [inputElev, setInputElev] = useState('0');
+  const [inputElev, setInputElev] = useState('');
   const [inputName, setInputName] = useState('');
+  const [samplingZ, setSamplingZ] = useState(false);
+
+  const [cogoLat, setCogoLat] = useState('');
+  const [cogoLon, setCogoLon] = useState('');
+  const [cogoBearing, setCogoBearing] = useState('90');
+  const [cogoDist, setCogoDist] = useState('100');
+  const [cogoVMode, setCogoVMode] = useState<'deltaZ' | 'slopePct'>('deltaZ');
+  const [cogoVVal, setCogoVVal] = useState('0');
+
+  const [designElevInput, setDesignElevInput] = useState('');
 
   const analysisTools: Array<{
     id: SurveyToolMode;
@@ -121,6 +161,7 @@ export function DrawerSurvey({
     { id: 'distance', label: t.toolDistance, hint: t.toolDistanceHint, icon: Ruler },
     { id: 'area', label: t.toolArea, hint: t.toolAreaHint, icon: Maximize2 },
     { id: 'profile', label: t.toolProfile, hint: t.toolProfileHint, icon: TrendingUp },
+    { id: 'cut-fill', label: t.toolCutFill, hint: t.toolCutFillHint, icon: Layers },
   ];
 
   const drawTools: Array<{
@@ -132,6 +173,8 @@ export function DrawerSurvey({
     { id: 'draw-point', label: t.toolDrawPoint, hint: t.toolDrawPointHint, icon: MapPin },
     { id: 'draw-line', label: t.toolDrawLine, hint: t.toolDrawLineHint, icon: Spline },
     { id: 'draw-polygon', label: t.toolDrawPolygon, hint: t.toolDrawPolygonHint, icon: Pentagon },
+    { id: 'draw-circle', label: t.toolDrawCircle, hint: t.toolDrawCircleHint, icon: Circle },
+    { id: 'draw-rect', label: t.toolDrawRect, hint: t.toolDrawRectHint, icon: Square },
     { id: 'edit', label: t.toolEdit, hint: t.toolEditHint, icon: Pencil },
   ];
 
@@ -141,20 +184,51 @@ export function DrawerSurvey({
     return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')} UTC`;
   };
 
-  const handleManualPointSubmit = (e: React.FormEvent) => {
+  const handleManualPointSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const lat = Number(inputLat);
     const lon = Number(inputLon);
-    const elev = Number(inputElev) || 0;
     if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
       return;
     }
-    onAddPointByCoords(lat, lon, elev, inputName.trim() || undefined);
+    let elev = inputElev.trim() === '' ? NaN : Number(inputElev);
+    if (!Number.isFinite(elev) && onSampleDemElevation) {
+      elev = await onSampleDemElevation(lat, lon);
+    }
+    onAddPointByCoords(lat, lon, Number.isFinite(elev) ? elev : 0, inputName.trim() || undefined);
     setInputLat('');
     setInputLon('');
-    setInputElev('0');
+    setInputElev('');
     setInputName('');
     setAddByCoordOpen(false);
+  };
+
+  const handleSampleDemClick = async () => {
+    if (!onSampleDemElevation) return;
+    const lat = Number(inputLat);
+    const lon = Number(inputLon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+    setSamplingZ(true);
+    try {
+      const z = await onSampleDemElevation(lat, lon);
+      setInputElev(String(Number(z.toFixed(2))));
+    } finally {
+      setSamplingZ(false);
+    }
+  };
+
+  const handleCogoSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onCogoStakeout) return;
+    const sLat = Number(cogoLat);
+    const sLon = Number(cogoLon);
+    const brng = Number(cogoBearing);
+    const dist = Number(cogoDist);
+    const vVal = Number(cogoVVal) || 0;
+    if (!Number.isFinite(sLat) || !Number.isFinite(sLon) || !Number.isFinite(brng) || !Number.isFinite(dist) || dist <= 0) {
+      return;
+    }
+    onCogoStakeout(sLat, sLon, brng, dist, cogoVMode, vVal);
   };
 
   const selectedFeature = selectedDrawnId
@@ -286,15 +360,147 @@ export function DrawerSurvey({
                       className="w-full border border-slate-700 bg-[#090C10] px-1.5 py-1 text-[11px] text-slate-100 focus:border-cyan-500 focus:outline-none"
                     />
                   </div>
-                  <button
-                    type="submit"
-                    className="w-full bg-cyan-600 hover:bg-cyan-500 py-1.5 text-xs font-medium text-white"
-                  >
-                    {t.addVertexBtn}
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={samplingZ || !onSampleDemElevation}
+                      onClick={handleSampleDemClick}
+                      className="flex-1 border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-40 py-1.5 text-[11px] font-medium text-emerald-200"
+                    >
+                      {samplingZ ? '...' : t.sampleDemBtn}
+                    </button>
+                    <button
+                      type="submit"
+                      className="flex-1 bg-cyan-600 hover:bg-cyan-500 py-1.5 text-xs font-medium text-white"
+                    >
+                      {t.addVertexBtn}
+                    </button>
+                  </div>
                 </form>
               )}
             </div>
+
+            {/* COGO Bearing & Distance Stakeout */}
+            {onCogoStakeout && (
+              <div className="pt-1 border-t border-slate-800/80">
+                <button
+                  type="button"
+                  onClick={() => setCogoOpen((v) => !v)}
+                  className="w-full flex items-center justify-between text-[11px] text-amber-300 hover:text-amber-200 py-1"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Navigation className="w-3.5 h-3.5" />
+                    <span>{t.cogoStakeoutTitle}</span>
+                  </span>
+                  {cogoOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                </button>
+
+                {cogoOpen && (
+                  <form onSubmit={handleCogoSubmit} className="mt-2 space-y-2">
+                    {lastCoordHint && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCogoLat(String(Number(lastCoordHint.lat.toFixed(6))));
+                          setCogoLon(String(Number(lastCoordHint.lon.toFixed(6))));
+                        }}
+                        className="w-full border border-slate-700 bg-[#090C10] hover:border-amber-500/50 py-1 text-[10px] text-amber-200"
+                      >
+                        {t.cogoUseLastPoint} ({lastCoordHint.lat.toFixed(4)}°, {lastCoordHint.lon.toFixed(4)}°)
+                      </button>
+                    )}
+                    <div className="grid grid-cols-2 gap-1.5 font-mono">
+                      <input
+                        type="number"
+                        step="any"
+                        required
+                        dir="ltr"
+                        placeholder="Start Lat °"
+                        value={cogoLat}
+                        onChange={(e) => setCogoLat(e.target.value)}
+                        className="w-full border border-slate-700 bg-[#090C10] px-1.5 py-1 text-[11px] text-slate-100 focus:border-amber-500 focus:outline-none"
+                      />
+                      <input
+                        type="number"
+                        step="any"
+                        required
+                        dir="ltr"
+                        placeholder="Start Lon °"
+                        value={cogoLon}
+                        onChange={(e) => setCogoLon(e.target.value)}
+                        className="w-full border border-slate-700 bg-[#090C10] px-1.5 py-1 text-[11px] text-slate-100 focus:border-amber-500 focus:outline-none"
+                      />
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5 font-mono">
+                      <div>
+                        <label className="block text-[9px] font-sans text-slate-500 mb-0.5">{t.cogoBearingDeg}</label>
+                        <input
+                          type="number"
+                          step="any"
+                          required
+                          dir="ltr"
+                          value={cogoBearing}
+                          onChange={(e) => setCogoBearing(e.target.value)}
+                          className="w-full border border-slate-700 bg-[#090C10] px-1.5 py-1 text-[11px] text-slate-100 focus:border-amber-500 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[9px] font-sans text-slate-500 mb-0.5">{t.cogoDistanceM}</label>
+                        <input
+                          type="number"
+                          step="any"
+                          required
+                          dir="ltr"
+                          value={cogoDist}
+                          onChange={(e) => setCogoDist(e.target.value)}
+                          className="w-full border border-slate-700 bg-[#090C10] px-1.5 py-1 text-[11px] text-slate-100 focus:border-amber-500 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[9px] font-sans text-slate-500 mb-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setCogoVMode((m) => (m === 'deltaZ' ? 'slopePct' : 'deltaZ'))}
+                            className="text-cyan-400 underline"
+                          >
+                            {cogoVMode === 'deltaZ' ? t.cogoDeltaZM : t.cogoSlopePct}
+                          </button>
+                        </label>
+                        <input
+                          type="number"
+                          step="any"
+                          dir="ltr"
+                          value={cogoVVal}
+                          onChange={(e) => setCogoVVal(e.target.value)}
+                          className="w-full border border-slate-700 bg-[#090C10] px-1.5 py-1 text-[11px] text-slate-100 focus:border-amber-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                    <button
+                      type="submit"
+                      className="w-full bg-amber-600 hover:bg-amber-500 py-1.5 text-xs font-medium text-white"
+                    >
+                      {t.cogoPlotBtn}
+                    </button>
+                  </form>
+                )}
+              </div>
+            )}
+
+            {/* One-tap Snap All Drawings to Active DEM */}
+            {onSnapAllToDem && drawnFeatures.length > 0 && (
+              <button
+                type="button"
+                onClick={onSnapAllToDem}
+                className="w-full flex items-center justify-center gap-1.5 border border-emerald-500/45 bg-emerald-500/10 hover:bg-emerald-500/20 py-1.5 text-[11px] font-medium text-emerald-200"
+              >
+                <Mountain className="w-3.5 h-3.5" />
+                <span className="truncate">
+                  {t.snapDrawingsToDem}
+                  {activeDemName ? ` (${activeDemName})` : ''}
+                </span>
+              </button>
+            )}
           </div>
         )}
       </section>
@@ -389,6 +595,16 @@ export function DrawerSurvey({
                         </button>
 
                         <div className="flex items-center gap-0.5 shrink-0">
+                          {feat.type === 'polygon' && onComputeCutFillForFeature && (
+                            <button
+                              type="button"
+                              onClick={() => onComputeCutFillForFeature(feat)}
+                              className="p-1 text-slate-400 hover:text-amber-300"
+                              title={t.toolCutFill}
+                            >
+                              <Layers className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onUpdateDrawnMeta(feat.id, { visible: !feat.visible })}
@@ -606,6 +822,96 @@ export function DrawerSurvey({
                 {probeResult.slopeDeg}° · {probeResult.aspectDeg}°
               </div>
             </div>
+            {probeResult.elevationSource && (
+              <div className="col-span-2 text-[10px] font-sans text-emerald-300 border-t border-slate-800/80 pt-1.5">
+                {t.demSourceLabel}: {probeResult.elevationSource}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {cutFillResult && (
+        <section className="border border-amber-500/45 bg-[#0D1219] p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-200">
+              <Layers className="w-3.5 h-3.5 text-amber-400" />
+              <span>{t.cutFillTitle}</span>
+            </div>
+            <span className="text-[10px] font-mono text-slate-400 ltr-nums">
+              {cutFillResult.sampleCount} {t.cutFillSamples}
+            </span>
+          </div>
+
+          <div className="flex items-end gap-1.5">
+            <div className="flex-1">
+              <label className="block text-[10px] text-slate-400 mb-0.5">{t.cutFillTargetElev}</label>
+              <input
+                type="number"
+                step="0.1"
+                dir="ltr"
+                placeholder={String(cutFillResult.meanElev)}
+                value={designElevInput}
+                onChange={(e) => setDesignElevInput(e.target.value)}
+                className="w-full border border-slate-700 bg-[#090C10] px-2 py-1 text-xs font-mono text-slate-100 focus:border-amber-500 focus:outline-none"
+              />
+            </div>
+            {onRecalcCutFill && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDesignElevInput(String(cutFillResult.meanElev));
+                    onRecalcCutFill(cutFillResult.meanElev);
+                  }}
+                  className="px-2 py-1.5 border border-slate-700 bg-slate-900 hover:bg-slate-800 text-[10px] text-slate-200"
+                >
+                  {t.cutFillSetMean}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const parsed = Number(designElevInput);
+                    onRecalcCutFill(Number.isFinite(parsed) && designElevInput.trim() !== '' ? parsed : null);
+                  }}
+                  className="px-2.5 py-1.5 bg-amber-600 hover:bg-amber-500 text-[10px] font-medium text-white"
+                >
+                  {t.cutFillRecalc}
+                </button>
+              </>
+            )}
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 font-mono tabular-nums pt-1 border-t border-slate-800/80">
+            <div>
+              <div className="text-[10px] font-sans text-slate-500">{t.cutFillCutVol}</div>
+              <div className="text-xs font-semibold text-rose-300 ltr-nums">
+                {cutFillResult.cutVolumeM3.toLocaleString()} m³
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] font-sans text-slate-500">{t.cutFillFillVol}</div>
+              <div className="text-xs font-semibold text-emerald-300 ltr-nums">
+                {cutFillResult.fillVolumeM3.toLocaleString()} m³
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] font-sans text-slate-500">{t.cutFillNetVol}</div>
+              <div className="text-xs font-semibold text-cyan-300 ltr-nums">
+                {cutFillResult.netVolumeM3 >= 0 ? '+' : ''}
+                {cutFillResult.netVolumeM3.toLocaleString()} m³
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono ltr-nums border-t border-slate-800/80 pt-1.5">
+            <span>{formatArea(cutFillResult.polygonAreaSqM)}</span>
+            <span>
+              {cutFillResult.minElev}m – {cutFillResult.maxElev}m (avg {cutFillResult.meanElev}m)
+            </span>
+          </div>
+          <div className="text-[10px] text-emerald-300 truncate">
+            {t.demSourceLabel}: {cutFillResult.elevationSource}
           </div>
         </section>
       )}
