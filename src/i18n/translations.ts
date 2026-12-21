@@ -241,6 +241,20 @@ export interface Translations {
   exportingLabel: string;
   exportEmptySubLayers: string;
   layerControlsBtn: string;
+  // Color editing & pro layer controls
+  layerColorLabel: string;
+  resetColorsBtn: string;
+  lineWidthLabel: string;
+  pointSizeLabel: string;
+  showLabelsLabel: string;
+  labelsOn: string;
+  labelsOff: string;
+  searchSubLayersPlaceholder: string;
+  zoomSubLayerTitle: string;
+  changeSubLayerColorTitle: string;
+  geomPointsShort: string;
+  geomLinesShort: string;
+  geomPolygonsShort: string;
 }
 
 const EN: Translations = {
@@ -475,6 +489,19 @@ const EN: Translations = {
   exportingLabel: 'Exporting...',
   exportEmptySubLayers: 'No visible features to export. Enable at least one sub-layer.',
   layerControlsBtn: 'Controls',
+  layerColorLabel: 'Layer Color',
+  resetColorsBtn: 'Original',
+  lineWidthLabel: 'Line Width',
+  pointSizeLabel: 'Point Size',
+  showLabelsLabel: 'Text Labels',
+  labelsOn: 'Shown',
+  labelsOff: 'Hidden',
+  searchSubLayersPlaceholder: 'Filter layers...',
+  zoomSubLayerTitle: 'Zoom to sub-layer',
+  changeSubLayerColorTitle: 'Change sub-layer color',
+  geomPointsShort: 'PT',
+  geomLinesShort: 'LN',
+  geomPolygonsShort: 'PG',
 };
 
 const AR: Translations = {
@@ -709,6 +736,19 @@ const AR: Translations = {
   exportingLabel: 'جاري التصدير...',
   exportEmptySubLayers: 'لا توجد عناصر ظاهرة للتصدير. فعّل طبقة داخلية واحدة على الأقل.',
   layerControlsBtn: 'تحكم',
+  layerColorLabel: 'لون الطبقة',
+  resetColorsBtn: 'الألوان الأصلية',
+  lineWidthLabel: 'سُمك الخط',
+  pointSizeLabel: 'حجم النقطة',
+  showLabelsLabel: 'النصوص والتسميات',
+  labelsOn: 'ظاهرة',
+  labelsOff: 'مخفية',
+  searchSubLayersPlaceholder: 'بحث في الطبقات...',
+  zoomSubLayerTitle: 'الانتقال إلى هذه الطبقة',
+  changeSubLayerColorTitle: 'تعديل لون الطبقة',
+  geomPointsShort: 'نقطة',
+  geomLinesShort: 'خط',
+  geomPolygonsShort: 'مضلع',
 };
 
 export const TRANSLATIONS: Record<Locale, Translations> = {

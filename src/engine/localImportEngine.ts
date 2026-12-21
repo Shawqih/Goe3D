@@ -12,6 +12,7 @@ import {
   saveClientDataset,
 } from './indexedDbStore.ts';
 import { parseDwgFile } from './dwgImportEngine.ts';
+import { resolveCadColorHex } from './cadColors.ts';
 import type { DemInspectionResult, LocalDatasetRecord } from './types.ts';
 
 export type ImportProgressCallback = (pct: number, stage: string) => void;
@@ -29,18 +30,6 @@ export interface GeoJsonFeatureCollection {
   type: 'FeatureCollection';
   features: GeoJsonFeature[];
 }
-
-const ACI_COLORS: Record<number, string> = {
-  1: '#EF4444',
-  2: '#FACC15',
-  3: '#22C55E',
-  4: '#06B6D4',
-  5: '#3B82F6',
-  6: '#D946EF',
-  7: '#F8FAFC',
-  8: '#94A3B8',
-  9: '#CBD5E1',
-};
 
 function sanitizeLocalId(input: string): string {
   return (
@@ -177,21 +166,44 @@ export async function parseDxfFileStreaming(
   requestedCrs: string,
   onProgress?: ImportProgressCallback
 ): Promise<{ geojson: GeoJsonFeatureCollection; usedCrs: string; featureCount: number }> {
-  const layerColors = new Map<string, number>();
+  const layerStyles = new Map<string, { aci?: number; rgb?: number }>();
   const rawFeatures: Array<{
     type: 'Point' | 'LineString' | 'Polygon';
     coords: Array<[number, number, number]>;
     props: Record<string, string | number | boolean | null>;
   }> = [];
 
+  const parseAci = (val: string): number => {
+    const n = parseInt(val, 10);
+    return Number.isFinite(n) ? Math.abs(n) : 256;
+  };
+  const parseRgb = (val: string): number | null => {
+    const n = parseInt(val, 10);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+  const getDxfColor = (entityAci: number | null, entityRgb: number | null, layerName: string): string => {
+    const ls = layerStyles.get(layerName);
+    const layerHex = ls
+      ? resolveCadColorHex({ entityRgb: ls.rgb, entityAci: ls.aci, fallback: '#06B6D4' })
+      : null;
+    return resolveCadColorHex({
+      entityRgb,
+      entityAci,
+      layerHex,
+      fallback: '#06B6D4',
+    });
+  };
+
   let inTables = false;
+  let inLayerTableRecord = false;
   let currentTableLayer = '';
   let inEntities = false;
   let waitingForSectionName = false;
 
   let curType = '';
   let curLayer = '0';
-  let curColor = 7;
+  let curColor: number | null = null; // null = omitted (BYLAYER unless 420 TrueColor is specified)
+  let curTrueColor: number | null = null;
   let curElev = 0;
   let x1 = 0,
     y1 = 0,
@@ -214,7 +226,8 @@ export async function parseDxfFileStreaming(
   let polyActive = false;
   let polyClosed = false;
   let polyLayer = '0';
-  let polyColor = 7;
+  let polyColor: number | null = null;
+  let polyTrueColor: number | null = null;
   let polyVerts: Array<{ x: number; y: number; z: number; bulge: number }> = [];
   let splineVerts: Array<[number, number, number]> = [];
   let hasX = false;
@@ -234,7 +247,8 @@ export async function parseDxfFileStreaming(
   const resetEntity = (nextType: string) => {
     curType = nextType;
     curLayer = '0';
-    curColor = 7;
+    curColor = null;
+    curTrueColor = null;
     curElev = 0;
     x1 = y1 = z1 = x2 = y2 = z2 = x3 = y3 = z3 = x4 = y4 = z4 = 0;
     radius = 0;
@@ -249,8 +263,7 @@ export async function parseDxfFileStreaming(
 
   const flushEntity = () => {
     if (!curType) return;
-    const resolvedColor =
-      ACI_COLORS[curColor] || ACI_COLORS[layerColors.get(curLayer) || 7] || '#06B6D4';
+    const resolvedColor = getDxfColor(curColor, curTrueColor, curLayer);
     const baseProps: Record<string, string | number | boolean | null> = {
       entityType: curType,
       layer: curLayer,
@@ -377,8 +390,7 @@ export async function parseDxfFileStreaming(
     if (code === 0 && value === 'ENDSEC') {
       if (polyActive && polyVerts.length >= 2) {
         const pts: Array<[number, number, number]> = polyVerts.map((v) => [v.x, v.y, v.z]);
-        const resolvedColor =
-          ACI_COLORS[polyColor] || ACI_COLORS[layerColors.get(polyLayer) || 7] || '#06B6D4';
+        const resolvedColor = getDxfColor(polyColor, polyTrueColor, polyLayer);
         trackCoord(pts[0][0], pts[0][1]);
         if (polyClosed && pts.length >= 3) {
           pts.push(pts[0]);
@@ -399,15 +411,29 @@ export async function parseDxfFileStreaming(
       flushEntity();
       curType = '';
       inTables = false;
+      inLayerTableRecord = false;
+      currentTableLayer = '';
       inEntities = false;
       return;
     }
 
     if (inTables) {
-      if (code === 0 && value === 'LAYER') currentTableLayer = '';
-      else if (code === 2) currentTableLayer = value;
-      else if (code === 62 && currentTableLayer) {
-        layerColors.set(currentTableLayer, Math.abs(parseInt(value, 10) || 7));
+      if (code === 0) {
+        inLayerTableRecord = value === 'LAYER';
+        currentTableLayer = '';
+      } else if (inLayerTableRecord) {
+        if (code === 2) {
+          currentTableLayer = value;
+        } else if (code === 62 && currentTableLayer) {
+          const prev = layerStyles.get(currentTableLayer) || {};
+          layerStyles.set(currentTableLayer, { ...prev, aci: parseAci(value) });
+        } else if (code === 420 && currentTableLayer) {
+          const rgb = parseRgb(value);
+          if (rgb !== null) {
+            const prev = layerStyles.get(currentTableLayer) || {};
+            layerStyles.set(currentTableLayer, { ...prev, rgb });
+          }
+        }
       }
       return;
     }
@@ -434,8 +460,7 @@ export async function parseDxfFileStreaming(
               ...tessellateBulgeSegment([a.x, a.y, a.z], [b.x, b.y, b.z], a.bulge, bulgeSteps)
             );
           }
-          const resolvedColor =
-            ACI_COLORS[polyColor] || ACI_COLORS[layerColors.get(polyLayer) || 7] || '#06B6D4';
+          const resolvedColor = getDxfColor(polyColor, polyTrueColor, polyLayer);
           if (polyClosed && expanded.length >= 3) {
             const last = polyVerts[polyVerts.length - 1];
             const first = polyVerts[0];
@@ -471,7 +496,8 @@ export async function parseDxfFileStreaming(
         polyActive = true;
         polyClosed = false;
         polyLayer = '0';
-        polyColor = 7;
+        polyColor = null;
+        polyTrueColor = null;
         polyVerts = [];
         resetEntity('POLYLINE');
       } else {
@@ -491,14 +517,16 @@ export async function parseDxfFileStreaming(
 
     if (curType === 'POLYLINE' && polyActive) {
       if (code === 8) polyLayer = value;
-      else if (code === 62) polyColor = Math.abs(parseInt(value, 10) || 7);
+      else if (code === 62) polyColor = parseAci(value);
+      else if (code === 420) polyTrueColor = parseRgb(value);
       else if (code === 70) polyClosed = ((parseInt(value, 10) || 0) & 1) === 1;
       else if (code === 30) curElev = parseFloat(value) || 0;
       return;
     }
 
     if (code === 8) curLayer = value;
-    else if (code === 62) curColor = Math.abs(parseInt(value, 10) || 7);
+    else if (code === 62) curColor = parseAci(value);
+    else if (code === 420) curTrueColor = parseRgb(value);
     else if (code === 38) curElev = parseFloat(value) || 0;
     else if (code === 70) flags = parseInt(value, 10) || 0;
     else if (code === 40) radius = parseFloat(value) || 0;

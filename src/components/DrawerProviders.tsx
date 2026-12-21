@@ -8,11 +8,17 @@ import {
   EyeOff,
   Globe,
   Layers,
+  LocateFixed,
   Mountain,
+  Palette,
   Plus,
+  RotateCcw,
+  Search,
   SlidersHorizontal,
+  Tag,
   Trash2,
 } from 'lucide-react';
+import { QUICK_LAYER_SWATCHES, normalizeCssColorHex } from '../engine/cadColors.ts';
 import type {
   Active3DTilesLayer,
   ActiveVectorLayer,
@@ -45,6 +51,13 @@ interface DrawerProvidersProps {
   onChangeVectorOpacity: (id: string, opacity: number) => void;
   onToggleSubLayer: (id: string, subLayerName: string) => void;
   onToggleAllSubLayers: (id: string, visible: boolean) => void;
+  onChangeLayerColor: (id: string, hexColor: string) => void;
+  onChangeSubLayerColor: (id: string, subLayerName: string, hexColor: string) => void;
+  onResetLayerColors: (id: string) => void;
+  onChangeLayerLineWidth: (id: string, width: number) => void;
+  onChangeLayerPointSize: (id: string, size: number) => void;
+  onToggleLayerLabels: (id: string) => void;
+  onFlyToSubLayer: (id: string, subLayerName: string) => void;
   onToggleVectorClamp: (id: string) => void;
   onExportVectorLayer: (id: string, format: ExportFormatId) => Promise<void> | void;
   onFlyToVectorLayer: (id: string) => void;
@@ -78,6 +91,13 @@ export function DrawerProviders({
   onChangeVectorOpacity,
   onToggleSubLayer,
   onToggleAllSubLayers,
+  onChangeLayerColor,
+  onChangeSubLayerColor,
+  onResetLayerColors,
+  onChangeLayerLineWidth,
+  onChangeLayerPointSize,
+  onToggleLayerLabels,
+  onFlyToSubLayer,
   onToggleVectorClamp,
   onExportVectorLayer,
   onFlyToVectorLayer,
@@ -100,6 +120,7 @@ export function DrawerProviders({
   const [terAttr, setTerAttr] = useState('');
 
   const [expandedLayerIds, setExpandedLayerIds] = useState<Record<string, boolean>>({});
+  const [subLayerQueries, setSubLayerQueries] = useState<Record<string, string>>({});
   const [exportingKey, setExportingKey] = useState<string | null>(null);
 
   const toggleExpandLayer = (id: string) => {
@@ -626,7 +647,153 @@ export function DrawerProviders({
                         </div>
                       </div>
 
-                      {/* Ground Clamping Toggle (Vector layers: KML, DXF, GeoJSON, SHP, GPX, CSV) */}
+                      {/* Geometry Stats Badges (PT / LN / PG) */}
+                      {!v.isRasterOverlay && v.geomStats && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono tabular-nums ltr-nums">
+                          {v.geomStats.points > 0 && (
+                            <span className="border border-amber-500/35 bg-amber-500/10 text-amber-300 px-1.5 py-0.5">
+                              {v.geomStats.points} {t.geomPointsShort}
+                            </span>
+                          )}
+                          {v.geomStats.lines > 0 && (
+                            <span className="border border-cyan-500/35 bg-cyan-500/10 text-cyan-300 px-1.5 py-0.5">
+                              {v.geomStats.lines} {t.geomLinesShort}
+                            </span>
+                          )}
+                          {v.geomStats.polygons > 0 && (
+                            <span className="border border-emerald-500/35 bg-emerald-500/10 text-emerald-300 px-1.5 py-0.5">
+                              {v.geomStats.polygons} {t.geomPolygonsShort}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Layer Color Override + Swatches + Reset Original Colors */}
+                      {!v.isRasterOverlay && (() => {
+                        const activeLayerHex = normalizeCssColorHex(v.overrideColor) || '#06B6D4';
+                        const hasColorOverride =
+                          Boolean(v.overrideColor) ||
+                          subLayers.some((s) => s.originalColor && s.color && s.color !== s.originalColor);
+                        return (
+                          <div className="pt-2 border-t border-slate-800/70 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-300">
+                                <Palette className="w-3 h-3 text-cyan-400" />
+                                <span>{t.layerColorLabel}</span>
+                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <label
+                                  className="relative w-5 h-5 rounded-sm border border-slate-500 cursor-pointer overflow-hidden"
+                                  style={{ backgroundColor: activeLayerHex }}
+                                  title={t.layerColorLabel}
+                                >
+                                  <input
+                                    type="color"
+                                    value={activeLayerHex}
+                                    onChange={(e) => onChangeLayerColor(v.id, e.target.value)}
+                                    className="opacity-0 absolute inset-0 w-full h-full cursor-pointer"
+                                    aria-label={t.layerColorLabel}
+                                  />
+                                </label>
+                                <button
+                                  type="button"
+                                  onClick={() => onResetLayerColors(v.id)}
+                                  className={`flex items-center gap-1 px-1.5 py-0.5 text-[10px] border transition-colors ${
+                                    hasColorOverride
+                                      ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-300 hover:bg-cyan-500/25'
+                                      : 'border-slate-700 text-slate-400 hover:text-slate-200'
+                                  }`}
+                                  title={t.resetColorsBtn}
+                                >
+                                  <RotateCcw className="w-2.5 h-2.5" />
+                                  <span>{t.resetColorsBtn}</span>
+                                </button>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 flex-wrap">
+                              {QUICK_LAYER_SWATCHES.map((sw) => {
+                                const isSel = v.overrideColor && normalizeCssColorHex(v.overrideColor) === sw;
+                                return (
+                                  <button
+                                    key={sw}
+                                    type="button"
+                                    onClick={() => onChangeLayerColor(v.id, sw)}
+                                    className={`w-5 h-5 rounded-sm border transition-transform ${
+                                      isSel
+                                        ? 'border-white scale-110 ring-1 ring-cyan-400'
+                                        : 'border-slate-600 hover:scale-105'
+                                    }`}
+                                    style={{ backgroundColor: sw }}
+                                    aria-label={`Color ${sw}`}
+                                  />
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })()}
+
+                      {/* Vector Styling: Line Width, Point Size & Text Labels Toggle */}
+                      {!v.isRasterOverlay && (
+                        <div className="pt-2 border-t border-slate-800/70 space-y-2">
+                          <div className="grid grid-cols-2 gap-2.5">
+                            <div>
+                              <div className="flex items-center justify-between text-[10px] mb-1">
+                                <span className="text-slate-400">{t.lineWidthLabel}</span>
+                                <span className="font-mono text-cyan-400 ltr-nums">
+                                  {(v.lineWidth ?? 2).toFixed(1)}px
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min="1"
+                                max="6"
+                                step="0.5"
+                                value={v.lineWidth ?? 2}
+                                onChange={(e) => onChangeLayerLineWidth(v.id, Number(e.target.value))}
+                                className="w-full accent-cyan-500"
+                              />
+                            </div>
+                            <div>
+                              <div className="flex items-center justify-between text-[10px] mb-1">
+                                <span className="text-slate-400">{t.pointSizeLabel}</span>
+                                <span className="font-mono text-amber-400 ltr-nums">
+                                  {v.pointSize ?? 6}px
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min="4"
+                                max="14"
+                                step="1"
+                                value={v.pointSize ?? 6}
+                                onChange={(e) => onChangeLayerPointSize(v.id, Number(e.target.value))}
+                                className="w-full accent-amber-500"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5 text-[11px] text-slate-300">
+                              <Tag className="w-3 h-3 text-cyan-400" />
+                              <span>{t.showLabelsLabel}</span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onToggleLayerLabels(v.id)}
+                              className={`px-2 py-0.5 text-[10px] font-medium border transition-colors shrink-0 ${
+                                v.showLabels !== false
+                                  ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-300'
+                                  : 'border-slate-700 bg-slate-900 text-slate-500'
+                              }`}
+                            >
+                              {v.showLabels !== false ? t.labelsOn : t.labelsOff}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Ground Clamping Toggle (Vector layers: KML, DXF, DWG, GeoJSON, SHP, GPX, CSV) */}
                       {!v.isRasterOverlay && (
                         <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/70">
                           <span className="text-[11px] text-slate-300">{t.clampToGroundLabel}</span>
@@ -644,67 +811,124 @@ export function DrawerProviders({
                         </div>
                       )}
 
-                      {/* Internal Sub-Layers (DXF Layers, KML Folders, GIS Categories) */}
-                      {subLayers.length > 0 && (
-                        <div className="pt-2 border-t border-slate-800/70 space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] font-medium text-slate-200">
-                              {t.subLayersTitle} ({visibleSubCount}/{subLayers.length})
-                            </span>
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => onToggleAllSubLayers(v.id, true)}
-                                className="px-1.5 py-0.5 text-[10px] border border-slate-700 text-emerald-300 hover:bg-emerald-500/10"
-                              >
-                                {t.showAllLayers}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => onToggleAllSubLayers(v.id, false)}
-                                className="px-1.5 py-0.5 text-[10px] border border-slate-700 text-slate-400 hover:text-white hover:bg-slate-800"
-                              >
-                                {t.hideAllLayers}
-                              </button>
+                      {/* Internal Sub-Layers (DXF/DWG Layers, KML Folders, GIS Categories) */}
+                      {subLayers.length > 0 && (() => {
+                        const query = (subLayerQueries[v.id] || '').trim().toLowerCase();
+                        const filteredSubs = query
+                          ? subLayers.filter((s) => s.name.toLowerCase().includes(query))
+                          : subLayers;
+                        return (
+                          <div className="pt-2 border-t border-slate-800/70 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-medium text-slate-200">
+                                {t.subLayersTitle} ({visibleSubCount}/{subLayers.length})
+                              </span>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => onToggleAllSubLayers(v.id, true)}
+                                  className="px-1.5 py-0.5 text-[10px] border border-slate-700 text-emerald-300 hover:bg-emerald-500/10"
+                                >
+                                  {t.showAllLayers}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onToggleAllSubLayers(v.id, false)}
+                                  className="px-1.5 py-0.5 text-[10px] border border-slate-700 text-slate-400 hover:text-white hover:bg-slate-800"
+                                >
+                                  {t.hideAllLayers}
+                                </button>
+                              </div>
+                            </div>
+
+                            {subLayers.length > 6 && (
+                              <div className="relative">
+                                <Search className="w-3 h-3 text-slate-500 absolute top-1/2 -translate-y-1/2 start-2 pointer-events-none" />
+                                <input
+                                  type="text"
+                                  value={subLayerQueries[v.id] || ''}
+                                  onChange={(e) =>
+                                    setSubLayerQueries((prev) => ({
+                                      ...prev,
+                                      [v.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder={t.searchSubLayersPlaceholder}
+                                  className="w-full border border-slate-700 bg-[#0D1219] ps-7 pe-2 py-1 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+                                />
+                              </div>
+                            )}
+
+                            <div className="max-h-52 overflow-y-auto geosurvey-scroll divide-y divide-slate-800/60 border border-slate-800 bg-[#0D1219]">
+                              {filteredSubs.map((sl) => {
+                                const slHex = normalizeCssColorHex(sl.color) || '#06B6D4';
+                                return (
+                                  <div
+                                    key={sl.name}
+                                    className={`flex items-center justify-between gap-1.5 px-2 py-1.5 transition-colors ${
+                                      sl.visible ? 'text-slate-100 hover:bg-slate-800/35' : 'text-slate-500 hover:bg-slate-800/20'
+                                    }`}
+                                  >
+                                    <label
+                                      className="relative w-4 h-4 rounded-sm border border-slate-500 shrink-0 cursor-pointer overflow-hidden"
+                                      style={{
+                                        backgroundColor: sl.visible ? slHex : 'transparent',
+                                      }}
+                                      title={t.changeSubLayerColorTitle}
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      <input
+                                        type="color"
+                                        value={slHex}
+                                        onChange={(e) =>
+                                          onChangeSubLayerColor(v.id, sl.name, e.target.value)
+                                        }
+                                        className="opacity-0 absolute inset-0 w-full h-full cursor-pointer"
+                                        aria-label={`${t.changeSubLayerColorTitle}: ${sl.name}`}
+                                      />
+                                    </label>
+                                    <button
+                                      type="button"
+                                      onClick={() => onToggleSubLayer(v.id, sl.name)}
+                                      className="flex items-center justify-between gap-1.5 min-w-0 flex-1 text-start"
+                                    >
+                                      <span className={`text-[11px] truncate ${sl.visible ? '' : 'line-through'}`}>
+                                        {sl.name}
+                                      </span>
+                                      <span className="text-[10px] font-mono tabular-nums text-slate-500 ltr-nums shrink-0">
+                                        {sl.count}
+                                      </span>
+                                    </button>
+                                    <div className="flex items-center gap-0.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => onFlyToSubLayer(v.id, sl.name)}
+                                        className="p-1 text-slate-500 hover:text-cyan-400 transition-colors"
+                                        title={t.zoomSubLayerTitle}
+                                        aria-label={`${t.zoomSubLayerTitle}: ${sl.name}`}
+                                      >
+                                        <LocateFixed className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => onToggleSubLayer(v.id, sl.name)}
+                                        className="p-1"
+                                        aria-label={sl.visible ? 'Hide sub-layer' : 'Show sub-layer'}
+                                      >
+                                        {sl.visible ? (
+                                          <Eye className="w-3 h-3 text-cyan-400" />
+                                        ) : (
+                                          <EyeOff className="w-3 h-3 text-slate-600" />
+                                        )}
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
                             </div>
                           </div>
-
-                          <div className="max-h-44 overflow-y-auto geosurvey-scroll divide-y divide-slate-800/60 border border-slate-800 bg-[#0D1219]">
-                            {subLayers.map((sl) => (
-                              <button
-                                key={sl.name}
-                                type="button"
-                                onClick={() => onToggleSubLayer(v.id, sl.name)}
-                                className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-start transition-colors ${
-                                  sl.visible ? 'text-slate-100 hover:bg-slate-800/40' : 'text-slate-500 hover:bg-slate-800/20'
-                                }`}
-                              >
-                                <span className="flex items-center gap-2 min-w-0 flex-1">
-                                  <span
-                                    className="w-2.5 h-2.5 rounded-sm border border-slate-600 shrink-0"
-                                    style={{
-                                      backgroundColor: sl.visible ? sl.color || '#06B6D4' : 'transparent',
-                                    }}
-                                  />
-                                  <span className={`text-[11px] truncate ${sl.visible ? '' : 'line-through'}`}>
-                                    {sl.name}
-                                  </span>
-                                </span>
-                                <span className="flex items-center gap-1.5 shrink-0">
-                                  <span className="text-[10px] font-mono tabular-nums text-slate-500 ltr-nums">
-                                    {sl.count}
-                                  </span>
-                                  {sl.visible ? (
-                                    <Eye className="w-3 h-3 text-cyan-400" />
-                                  ) : (
-                                    <EyeOff className="w-3 h-3 text-slate-600" />
-                                  )}
-                                </span>
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
+                        );
+                      })()}
 
                       {/* Multi-Format Geospatial & Engineering Export */}
                       {v.canExport && (

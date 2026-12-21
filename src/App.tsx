@@ -863,6 +863,10 @@ export default function App() {
             visible: true,
             opacity: 1,
             clampedToGround: true,
+            lineWidth: handle.kind === 'primitives' ? 1.5 : 2.5,
+            pointSize: handle.kind === 'primitives' ? 5 : 6,
+            showLabels: true,
+            geomStats: handle.geomStats,
             subLayers: handle.subLayers,
             canExport: true,
             attribution: record.attribution,
@@ -1050,6 +1054,80 @@ export default function App() {
                 return { ...l, subLayers: nextSubs };
               })
             );
+          }}
+          onChangeLayerColor={(id, hexColor) => {
+            const handle = vectorSourcesRef.current.get(id);
+            if (!handle) return;
+            handle.setLayerColor(hexColor);
+            setVectorLayers((prev) =>
+              prev.map((l) => {
+                if (l.id !== id) return l;
+                const nextSubs = (l.subLayers || []).map((s) => ({ ...s, color: hexColor }));
+                return { ...l, overrideColor: hexColor, subLayers: nextSubs };
+              })
+            );
+          }}
+          onChangeSubLayerColor={(id, subLayerName, hexColor) => {
+            const handle = vectorSourcesRef.current.get(id);
+            if (!handle) return;
+            handle.setSubLayerColor(subLayerName, hexColor);
+            setVectorLayers((prev) =>
+              prev.map((l) => {
+                if (l.id !== id) return l;
+                const nextSubs = (l.subLayers || []).map((s) =>
+                  s.name === subLayerName ? { ...s, color: hexColor } : s
+                );
+                return { ...l, subLayers: nextSubs };
+              })
+            );
+          }}
+          onResetLayerColors={(id) => {
+            const handle = vectorSourcesRef.current.get(id);
+            if (!handle) return;
+            handle.resetColors();
+            setVectorLayers((prev) =>
+              prev.map((l) => {
+                if (l.id !== id) return l;
+                const nextSubs = (l.subLayers || []).map((s) => ({
+                  ...s,
+                  color: s.originalColor || s.color,
+                }));
+                return { ...l, overrideColor: undefined, subLayers: nextSubs };
+              })
+            );
+          }}
+          onChangeLayerLineWidth={(id, width) => {
+            const handle = vectorSourcesRef.current.get(id);
+            if (handle) handle.setLineWidth(width);
+            setVectorLayers((prev) =>
+              prev.map((l) => (l.id === id ? { ...l, lineWidth: width } : l))
+            );
+          }}
+          onChangeLayerPointSize={(id, size) => {
+            const handle = vectorSourcesRef.current.get(id);
+            if (handle) handle.setPointSize(size);
+            setVectorLayers((prev) =>
+              prev.map((l) => (l.id === id ? { ...l, pointSize: size } : l))
+            );
+          }}
+          onToggleLayerLabels={(id) => {
+            const handle = vectorSourcesRef.current.get(id);
+            if (!handle) return;
+            setVectorLayers((prev) =>
+              prev.map((l) => {
+                if (l.id !== id) return l;
+                const nextShow = l.showLabels === false;
+                handle.setLabelsVisible(nextShow);
+                return { ...l, showLabels: nextShow };
+              })
+            );
+          }}
+          onFlyToSubLayer={(id, subLayerName) => {
+            const handle = vectorSourcesRef.current.get(id);
+            if (handle && viewerRef.current) {
+              handle.flyToSubLayer(viewerRef.current, subLayerName);
+              collapseIfMobile();
+            }
           }}
           onToggleVectorClamp={(id) => {
             const handle = vectorSourcesRef.current.get(id);

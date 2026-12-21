@@ -27,7 +27,14 @@ import {
   getSessionObjectUrl,
 } from '../indexedDbStore.ts';
 import { sampleRegisteredDemElevation } from '../localDemEngine.ts';
+import { normalizeCssColorHex } from '../cadColors.ts';
 import type { LayerSubItem } from '../types.ts';
+
+export interface GeomStats {
+  points: number;
+  lines: number;
+  polygons: number;
+}
 
 export interface LoadedVectorHandle {
   kind: 'datasource' | 'primitives';
@@ -36,11 +43,19 @@ export interface LoadedVectorHandle {
   polylineCollection?: PolylineCollection;
   bounds?: [number, number, number, number];
   featureCount: number;
+  geomStats: GeomStats;
   subLayers: LayerSubItem[];
   setVisible: (visible: boolean) => void;
   setOpacity: (opacity: number) => void;
   setSubLayerVisible: (subLayerName: string, visible: boolean) => void;
   setAllSubLayersVisible: (visible: boolean) => void;
+  setSubLayerColor: (subLayerName: string, hexColor: string) => void;
+  setLayerColor: (hexColor: string) => void;
+  resetColors: () => void;
+  setLineWidth: (width: number) => void;
+  setPointSize: (size: number) => void;
+  setLabelsVisible: (visible: boolean) => void;
+  flyToSubLayer: (viewer: Viewer, subLayerName: string) => void;
   setClampToGround: (clamped: boolean) => void;
   extractExportGeoJson: () => RawExportGeoJson;
   flyTo: (viewer: Viewer) => void;
@@ -70,6 +85,50 @@ function updateBounds(
   if (lat < bounds[1]) bounds[1] = lat;
   if (lon > bounds[2]) bounds[2] = lon;
   if (lat > bounds[3]) bounds[3] = lat;
+}
+
+function updateSubBounds(
+  map: Map<string, [number, number, number, number]>,
+  subLayer: string,
+  lon: number,
+  lat: number
+): void {
+  if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
+  let b = map.get(subLayer);
+  if (!b) {
+    b = [180, 90, -180, -90];
+    map.set(subLayer, b);
+  }
+  updateBounds(b, lon, lat);
+}
+
+function flyToRectBounds(viewer: Viewer, b: [number, number, number, number] | undefined): void {
+  if (!b || b[0] > b[2] || b[1] > b[3]) return;
+  const spanLon = b[2] - b[0];
+  const spanLat = b[3] - b[1];
+  const padLon = spanLon < 1e-5 ? 0.0025 : Math.max(0.0005, spanLon * 0.14);
+  const padLat = spanLat < 1e-5 ? 0.0025 : Math.max(0.0005, spanLat * 0.14);
+  viewer.camera.flyTo({
+    destination: Rectangle.fromDegrees(
+      Math.max(-180, b[0] - padLon),
+      Math.max(-89.9, b[1] - padLat),
+      Math.min(180, b[2] + padLon),
+      Math.min(89.9, b[3] + padLat)
+    ),
+    duration: 0.9,
+  });
+}
+
+function extractFeatureColorHex(props: Record<string, unknown> | null | undefined): string | null {
+  if (!props) return null;
+  const candidate =
+    props.stroke ??
+    props.color ??
+    props.strokeColor ??
+    props['stroke-color'] ??
+    props.fill ??
+    props['marker-color'];
+  return normalizeCssColorHex(candidate);
 }
 
 function resolveFeatureSubLayer(
@@ -138,6 +197,12 @@ interface EntityOriginalState {
   basePolygonOutlineColor?: Color;
   baseBillboardColor?: Color;
   baseLabelColor?: Color;
+  origPointColor?: Color;
+  origPolylineColor?: Color;
+  origPolygonColor?: Color;
+  origPolygonOutlineColor?: Color;
+  origBillboardColor?: Color;
+  origLabelColor?: Color;
   origHeightRefPoint?: HeightReference;
   origHeightRefBillboard?: HeightReference;
   origHeightRefLabel?: HeightReference;
@@ -181,18 +246,31 @@ function mountHugeGeoJsonAsPrimitives(
   const defaultPointColor = Color.fromCssColorString('#F59E0B');
   const defaultLineColor = Color.fromCssColorString('#06B6D4');
   const bounds: [number, number, number, number] = [180, 90, -180, -90];
+  const subLayerBounds = new Map<string, [number, number, number, number]>();
+  const geomStats: GeomStats = { points: 0, lines: 0, polygons: 0 };
   let count = 0;
   let currentOpacity = 1.0;
   let isMasterVisible = true;
   const hiddenSubLayers = new Set<string>();
+  const subLayerColorOverrides = new Map<string, string>();
+  let layerColorOverride: string | null = null;
 
-  const subLayerMeta = new Map<string, { count: number; color: string }>();
-  const pointRecords: Array<{ prim: ReturnType<PointPrimitiveCollection['add']>; subLayer: string; baseColor: Color }> = [];
-  const lineRecords: Array<{ prim: ReturnType<PolylineCollection['add']>; subLayer: string; baseColor: Color }> = [];
+  const subLayerMeta = new Map<string, { count: number; color: string; originalColor: string }>();
+  const pointRecords: Array<{
+    prim: ReturnType<PointPrimitiveCollection['add']>;
+    subLayer: string;
+    baseColor: Color;
+    origColor: Color;
+  }> = [];
+  const lineRecords: Array<{
+    prim: ReturnType<PolylineCollection['add']>;
+    subLayer: string;
+    baseColor: Color;
+    origColor: Color;
+  }> = [];
 
   const parseStrokeHex = (props: Record<string, unknown> | null | undefined, fallback: string): string => {
-    const stroke = props?.stroke;
-    return typeof stroke === 'string' && stroke.trim() ? stroke.trim() : fallback;
+    return extractFeatureColorHex(props) || fallback;
   };
 
   const toColor = (hex: string, fallback: Color): Color => {
@@ -206,7 +284,7 @@ function mountHugeGeoJsonAsPrimitives(
   const trackSub = (name: string, hex: string) => {
     const cur = subLayerMeta.get(name);
     if (cur) cur.count++;
-    else subLayerMeta.set(name, { count: 1, color: hex });
+    else subLayerMeta.set(name, { count: 1, color: hex, originalColor: hex });
   };
 
   for (let i = 0; i < features.length; i++) {
@@ -220,17 +298,19 @@ function mountHugeGeoJsonAsPrimitives(
       const c = geom.coordinates as number[];
       if (!Array.isArray(c) || c.length < 2) continue;
       updateBounds(bounds, c[0], c[1]);
+      updateSubBounds(subLayerBounds, subLayer, c[0], c[1]);
       const hex = parseStrokeHex(f.properties, '#F59E0B');
       const col = toColor(hex, defaultPointColor);
       const elev = resolveGroundElev(viewer, c[0], c[1], Number(c[2]) || 0);
       const prim = points.add({
         position: Cartesian3.fromDegrees(c[0], c[1], elev + 0.5),
-        pixelSize: 4,
+        pixelSize: 5,
         color: col,
         disableDepthTestDistance: 50000,
       });
-      pointRecords.push({ prim, subLayer, baseColor: col });
+      pointRecords.push({ prim, subLayer, baseColor: col, origColor: col.clone() });
       trackSub(subLayer, hex);
+      geomStats.points++;
       count++;
     } else if (type === 'LineString') {
       const coords = geom.coordinates as number[][];
@@ -240,6 +320,7 @@ function mountHugeGeoJsonAsPrimitives(
         const pt = coords[k];
         if (!Array.isArray(pt) || pt.length < 2) continue;
         updateBounds(bounds, pt[0], pt[1]);
+        updateSubBounds(subLayerBounds, subLayer, pt[0], pt[1]);
         const elev = resolveGroundElev(viewer, pt[0], pt[1], Number(pt[2]) || 0);
         flat.push(pt[0], pt[1], elev + 0.8);
       }
@@ -251,8 +332,9 @@ function mountHugeGeoJsonAsPrimitives(
           width: 1.5,
           material: Material.fromType('Color', { color: col.clone() }),
         });
-        lineRecords.push({ prim, subLayer, baseColor: col });
+        lineRecords.push({ prim, subLayer, baseColor: col, origColor: col.clone() });
         trackSub(subLayer, hex);
+        geomStats.lines++;
         count++;
       }
     } else if (type === 'Polygon') {
@@ -264,6 +346,7 @@ function mountHugeGeoJsonAsPrimitives(
         const pt = ring[k];
         if (!Array.isArray(pt) || pt.length < 2) continue;
         updateBounds(bounds, pt[0], pt[1]);
+        updateSubBounds(subLayerBounds, subLayer, pt[0], pt[1]);
         const elev = resolveGroundElev(viewer, pt[0], pt[1], Number(pt[2]) || 0);
         flat.push(pt[0], pt[1], elev + 0.8);
       }
@@ -275,8 +358,9 @@ function mountHugeGeoJsonAsPrimitives(
           width: 1.5,
           material: Material.fromType('Color', { color: col.clone() }),
         });
-        lineRecords.push({ prim, subLayer, baseColor: col });
+        lineRecords.push({ prim, subLayer, baseColor: col, origColor: col.clone() });
         trackSub(subLayer, hex);
+        geomStats.polygons++;
         count++;
       }
     }
@@ -286,7 +370,13 @@ function mountHugeGeoJsonAsPrimitives(
   viewer.scene.primitives.add(polylines);
 
   const subLayers: LayerSubItem[] = Array.from(subLayerMeta.entries())
-    .map(([name, m]) => ({ name, count: m.count, color: m.color, visible: true }))
+    .map(([name, m]) => ({
+      name,
+      count: m.count,
+      color: m.color,
+      originalColor: m.originalColor,
+      visible: true,
+    }))
     .sort((a, b) => b.count - a.count);
 
   const applyVisibility = () => {
@@ -294,6 +384,18 @@ function mountHugeGeoJsonAsPrimitives(
     polylines.show = isMasterVisible;
     for (const r of pointRecords) r.prim.show = isMasterVisible && !hiddenSubLayers.has(r.subLayer);
     for (const r of lineRecords) r.prim.show = isMasterVisible && !hiddenSubLayers.has(r.subLayer);
+  };
+
+  const applyOpacity = (opacity: number) => {
+    currentOpacity = Math.max(0, Math.min(1, opacity));
+    for (const r of pointRecords) {
+      r.prim.color = r.baseColor.withAlpha(r.baseColor.alpha * currentOpacity);
+    }
+    for (const r of lineRecords) {
+      if (r.prim.material?.uniforms) {
+        r.prim.material.uniforms.color = r.baseColor.withAlpha(r.baseColor.alpha * currentOpacity);
+      }
+    }
   };
 
   const hasValidBounds = bounds[0] <= bounds[2] && bounds[1] <= bounds[3];
@@ -320,22 +422,13 @@ function mountHugeGeoJsonAsPrimitives(
     polylineCollection: polylines,
     bounds: paddedBounds,
     featureCount: count,
+    geomStats,
     subLayers,
     setVisible(visible: boolean) {
       isMasterVisible = visible;
       applyVisibility();
     },
-    setOpacity(opacity: number) {
-      currentOpacity = Math.max(0, Math.min(1, opacity));
-      for (const r of pointRecords) {
-        r.prim.color = r.baseColor.withAlpha(r.baseColor.alpha * currentOpacity);
-      }
-      for (const r of lineRecords) {
-        if (r.prim.material?.uniforms) {
-          r.prim.material.uniforms.color = r.baseColor.withAlpha(r.baseColor.alpha * currentOpacity);
-        }
-      }
-    },
+    setOpacity: applyOpacity,
     setSubLayerVisible(subLayerName: string, visible: boolean) {
       if (visible) hiddenSubLayers.delete(subLayerName);
       else hiddenSubLayers.add(subLayerName);
@@ -346,16 +439,75 @@ function mountHugeGeoJsonAsPrimitives(
       else subLayers.forEach((s) => hiddenSubLayers.add(s.name));
       applyVisibility();
     },
+    setSubLayerColor(subLayerName: string, hexColor: string) {
+      const norm = normalizeCssColorHex(hexColor);
+      if (!norm) return;
+      const col = toColor(norm, defaultLineColor);
+      subLayerColorOverrides.set(subLayerName, norm);
+      for (const r of pointRecords) {
+        if (r.subLayer === subLayerName) r.baseColor = col.clone();
+      }
+      for (const r of lineRecords) {
+        if (r.subLayer === subLayerName) r.baseColor = col.clone();
+      }
+      applyOpacity(currentOpacity);
+    },
+    setLayerColor(hexColor: string) {
+      const norm = normalizeCssColorHex(hexColor);
+      if (!norm) return;
+      const col = toColor(norm, defaultLineColor);
+      layerColorOverride = norm;
+      subLayerColorOverrides.clear();
+      for (const r of pointRecords) r.baseColor = col.clone();
+      for (const r of lineRecords) r.baseColor = col.clone();
+      applyOpacity(currentOpacity);
+    },
+    resetColors() {
+      layerColorOverride = null;
+      subLayerColorOverrides.clear();
+      for (const r of pointRecords) r.baseColor = r.origColor.clone();
+      for (const r of lineRecords) r.baseColor = r.origColor.clone();
+      applyOpacity(currentOpacity);
+    },
+    setLineWidth(width: number) {
+      const w = Math.max(0.5, Math.min(10, width));
+      for (const r of lineRecords) r.prim.width = w;
+    },
+    setPointSize(size: number) {
+      const s = Math.max(2, Math.min(24, size));
+      for (const r of pointRecords) r.prim.pixelSize = s;
+    },
+    setLabelsVisible(_visible: boolean) {
+      // Primitive point/line clouds do not render text labels
+    },
+    flyToSubLayer(v: Viewer, subLayerName: string) {
+      flyToRectBounds(v, subLayerBounds.get(subLayerName));
+    },
     setClampToGround(_clamped: boolean) {
       // Massive primitive clouds are pre-clamped onto active DEM elevation on mount
     },
     extractExportGeoJson(): RawExportGeoJson {
       return {
         type: 'FeatureCollection',
-        features: features.filter((f) => {
-          const sl = resolveFeatureSubLayer(f.properties, f.geometry?.type || '');
-          return !hiddenSubLayers.has(sl);
-        }),
+        features: features
+          .filter((f) => {
+            const sl = resolveFeatureSubLayer(f.properties, f.geometry?.type || '');
+            return !hiddenSubLayers.has(sl);
+          })
+          .map((f) => {
+            const sl = resolveFeatureSubLayer(f.properties, f.geometry?.type || '');
+            const override = subLayerColorOverrides.get(sl) || layerColorOverride;
+            if (!override) return f;
+            const isPoly = f.geometry?.type === 'Polygon' || f.geometry?.type === 'MultiPolygon';
+            return {
+              ...f,
+              properties: {
+                ...(f.properties || {}),
+                stroke: override,
+                ...(isPoly ? { fill: override } : {}),
+              },
+            };
+          }),
       };
     },
     flyTo(v: Viewer) {
@@ -393,11 +545,16 @@ function buildDataSourceHandle(
 ): LoadedVectorHandle {
   const now = viewer.clock.currentTime;
   const states = new Map<string, EntityOriginalState>();
-  const subLayerMeta = new Map<string, { count: number; color?: string }>();
+  const subLayerMeta = new Map<string, { count: number; color?: string; originalColor?: string }>();
+  const subLayerBounds = new Map<string, [number, number, number, number]>();
   const hiddenSubLayers = new Set<string>();
+  const subLayerColorOverrides = new Map<string, string>();
+  let layerColorOverride: string | null = null;
+  const geomStats: GeomStats = { points: 0, lines: 0, polygons: 0 };
   const borderEntities: Entity[] = [];
   let isMasterVisible = true;
   let currentOpacity = 1.0;
+  let labelsVisible = true;
 
   // Snapshot existing entities first so helper polygon borders don't mutate during iteration
   const entitiesSnapshot = [...ds.entities.values];
@@ -428,27 +585,63 @@ function buildDataSourceHandle(
       ? resolveKmlEntitySubLayer(entity, ds.name)
       : resolveFeatureSubLayer(props, geomHint);
 
-    // Apply DXF/GeoJSON per-feature stroke colors if provided
-    const strokeHex = typeof props.stroke === 'string' ? props.stroke : undefined;
-    if (strokeHex) {
-      try {
-        const color = Color.fromCssColorString(strokeHex);
-        if (entity.polyline) entity.polyline.material = new ColorMaterialProperty(color);
-        if (entity.polygon) {
-          entity.polygon.material = new ColorMaterialProperty(color.withAlpha(0.26));
-          entity.polygon.outlineColor = new ConstantProperty(color);
+    if (entity.point || entity.billboard) geomStats.points++;
+    else if (entity.polyline) geomStats.lines++;
+    else if (entity.polygon) geomStats.polygons++;
+
+    // Record per-sub-layer geographic bounds for instant Zoom-to-Sub-Layer
+    if (entity.position) {
+      const pos = entity.position.getValue(now) as Cartesian3 | undefined;
+      if (pos) {
+        const c = Cartographic.fromCartesian(pos, Ellipsoid.WGS84);
+        updateSubBounds(subLayerBounds, subLayer, CesiumMath.toDegrees(c.longitude), CesiumMath.toDegrees(c.latitude));
+      }
+    }
+    if (entity.polyline?.positions) {
+      const pts = entity.polyline.positions.getValue(now) as Cartesian3[] | undefined;
+      if (pts) {
+        for (const p of pts) {
+          const c = Cartographic.fromCartesian(p, Ellipsoid.WGS84);
+          updateSubBounds(subLayerBounds, subLayer, CesiumMath.toDegrees(c.longitude), CesiumMath.toDegrees(c.latitude));
         }
-        if (entity.point) entity.point.color = new ConstantProperty(color);
+      }
+    }
+    if (entity.polygon?.hierarchy) {
+      const hier = entity.polygon.hierarchy.getValue(now) as { positions?: Cartesian3[] } | undefined;
+      if (hier?.positions) {
+        for (const p of hier.positions) {
+          const c = Cartographic.fromCartesian(p, Ellipsoid.WGS84);
+          updateSubBounds(subLayerBounds, subLayer, CesiumMath.toDegrees(c.longitude), CesiumMath.toDegrees(c.latitude));
+        }
+      }
+    }
+
+    // Apply DXF/DWG/GeoJSON simplestyle colors faithfully if provided
+    const strokeHex = extractFeatureColorHex(props) || undefined;
+    const fillHex = normalizeCssColorHex(props.fill) || undefined;
+    const markerHex = normalizeCssColorHex(props['marker-color']) || undefined;
+    if (strokeHex || fillHex || markerHex) {
+      try {
+        const baseColor = strokeHex ? Color.fromCssColorString(strokeHex) : undefined;
+        const fillColor = fillHex ? Color.fromCssColorString(fillHex) : baseColor;
+        const markerColor = markerHex ? Color.fromCssColorString(markerHex) : baseColor;
+        if (entity.polyline && baseColor) entity.polyline.material = new ColorMaterialProperty(baseColor);
+        if (entity.polygon) {
+          if (fillColor) entity.polygon.material = new ColorMaterialProperty(fillColor.withAlpha(0.28));
+          if (baseColor) entity.polygon.outlineColor = new ConstantProperty(baseColor);
+        }
+        if (entity.point && markerColor) entity.point.color = new ConstantProperty(markerColor);
       } catch {
-        // ignore invalid hex
+        // ignore invalid css color
       }
     }
 
     const orig: EntityOriginalState = { subLayer };
 
-    // Record base colors & clamp strictly to ground so NOTHING floats above the DEM
+    // Record base & original colors & clamp strictly to ground so NOTHING floats above the DEM
     if (entity.point) {
       orig.basePointColor = (entity.point.color?.getValue(now) as Color | undefined)?.clone() || Color.fromCssColorString('#F59E0B');
+      orig.origPointColor = orig.basePointColor.clone();
       orig.origHeightRefPoint = (entity.point.heightReference?.getValue(now) as HeightReference | undefined) ?? HeightReference.NONE;
       entity.point.heightReference = new ConstantProperty(HeightReference.CLAMP_TO_GROUND);
       entity.point.disableDepthTestDistance = new ConstantProperty(Number.POSITIVE_INFINITY);
@@ -456,6 +649,7 @@ function buildDataSourceHandle(
 
     if (entity.billboard) {
       orig.baseBillboardColor = (entity.billboard.color?.getValue(now) as Color | undefined)?.clone() || Color.WHITE.clone();
+      orig.origBillboardColor = orig.baseBillboardColor.clone();
       orig.origHeightRefBillboard = (entity.billboard.heightReference?.getValue(now) as HeightReference | undefined) ?? HeightReference.NONE;
       entity.billboard.heightReference = new ConstantProperty(HeightReference.CLAMP_TO_GROUND);
       entity.billboard.disableDepthTestDistance = new ConstantProperty(Number.POSITIVE_INFINITY);
@@ -463,6 +657,7 @@ function buildDataSourceHandle(
 
     if (entity.label) {
       orig.baseLabelColor = (entity.label.fillColor?.getValue(now) as Color | undefined)?.clone() || Color.WHITE.clone();
+      orig.origLabelColor = orig.baseLabelColor.clone();
       orig.origHeightRefLabel = (entity.label.heightReference?.getValue(now) as HeightReference | undefined) ?? HeightReference.NONE;
       entity.label.heightReference = new ConstantProperty(HeightReference.CLAMP_TO_GROUND);
       entity.label.disableDepthTestDistance = new ConstantProperty(Number.POSITIVE_INFINITY);
@@ -470,6 +665,7 @@ function buildDataSourceHandle(
 
     if (entity.polyline) {
       orig.basePolylineColor = extractColorFromMaterial(entity.polyline.material, now) || Color.fromCssColorString('#06B6D4');
+      orig.origPolylineColor = orig.basePolylineColor.clone();
       orig.origPolylineClamp = Boolean(entity.polyline.clampToGround?.getValue(now));
       entity.polyline.clampToGround = new ConstantProperty(true);
       entity.polyline.arcType = new ConstantProperty(ArcType.GEODESIC);
@@ -477,7 +673,9 @@ function buildDataSourceHandle(
 
     if (entity.polygon) {
       orig.basePolygonColor = extractColorFromMaterial(entity.polygon.material, now) || Color.fromCssColorString('#06B6D4').withAlpha(0.28);
+      orig.origPolygonColor = orig.basePolygonColor.clone();
       orig.basePolygonOutlineColor = (entity.polygon.outlineColor?.getValue(now) as Color | undefined)?.clone() || Color.fromCssColorString('#06B6D4');
+      orig.origPolygonOutlineColor = orig.basePolygonOutlineColor.clone();
       orig.origPolyPerPosHeight = Boolean(entity.polygon.perPositionHeight?.getValue(now));
       orig.origPolyHeight = entity.polygon.height;
       orig.origPolyExtruded = entity.polygon.extrudedHeight;
@@ -506,6 +704,7 @@ function buildDataSourceHandle(
         states.set(borderEnt.id, {
           subLayer,
           basePolylineColor: borderColor,
+          origPolylineColor: borderColor.clone(),
           isBorderHelper: true,
         });
       }
@@ -515,7 +714,7 @@ function buildDataSourceHandle(
       entity.model.heightReference = new ConstantProperty(HeightReference.CLAMP_TO_GROUND);
     }
 
-    // Add DXF/GeoJSON labels cleanly when count is reasonable
+    // Add DXF/DWG/GeoJSON labels cleanly when count is reasonable
     if (!isKml && entitiesSnapshot.length <= 2500 && typeof props.label === 'string' && entity.position && !entity.label) {
       const labelColor = Color.WHITE.clone();
       entity.label = {
@@ -529,24 +728,33 @@ function buildDataSourceHandle(
         disableDepthTestDistance: Number.POSITIVE_INFINITY,
       } as unknown as typeof entity.label;
       orig.baseLabelColor = labelColor;
+      orig.origLabelColor = labelColor.clone();
     }
 
     states.set(entity.id, orig);
 
     const swatchColor =
       strokeHex ||
+      markerHex ||
       orig.basePolylineColor?.toCssHexString() ||
       orig.basePointColor?.toCssHexString() ||
       orig.basePolygonOutlineColor?.toCssHexString() ||
+      fillHex ||
       '#06B6D4';
 
     const meta = subLayerMeta.get(subLayer);
     if (meta) meta.count++;
-    else subLayerMeta.set(subLayer, { count: 1, color: swatchColor });
+    else subLayerMeta.set(subLayer, { count: 1, color: swatchColor, originalColor: swatchColor });
   }
 
   const subLayers: LayerSubItem[] = Array.from(subLayerMeta.entries())
-    .map(([name, m]) => ({ name, count: m.count, color: m.color, visible: true }))
+    .map(([name, m]) => ({
+      name,
+      count: m.count,
+      color: m.color,
+      originalColor: m.originalColor,
+      visible: true,
+    }))
     .sort((a, b) => b.count - a.count);
 
   const applyVisibility = () => {
@@ -555,6 +763,9 @@ function buildDataSourceHandle(
       const st = states.get(ent.id);
       if (!st) continue;
       ent.show = isMasterVisible && !hiddenSubLayers.has(st.subLayer);
+      if (ent.label) {
+        ent.label.show = new ConstantProperty(labelsVisible);
+      }
     }
   };
 
@@ -636,10 +847,25 @@ function buildDataSourceHandle(
     if (sourceGeoJson?.features) {
       return {
         type: 'FeatureCollection',
-        features: sourceGeoJson.features.filter((f) => {
-          const sl = resolveFeatureSubLayer(f.properties, f.geometry?.type || '');
-          return !hiddenSubLayers.has(sl);
-        }),
+        features: sourceGeoJson.features
+          .filter((f) => {
+            const sl = resolveFeatureSubLayer(f.properties, f.geometry?.type || '');
+            return !hiddenSubLayers.has(sl);
+          })
+          .map((f) => {
+            const sl = resolveFeatureSubLayer(f.properties, f.geometry?.type || '');
+            const override = subLayerColorOverrides.get(sl) || layerColorOverride;
+            if (!override) return f;
+            const isPoly = f.geometry?.type === 'Polygon' || f.geometry?.type === 'MultiPolygon';
+            return {
+              ...f,
+              properties: {
+                ...(f.properties || {}),
+                stroke: override,
+                ...(isPoly ? { fill: override } : {}),
+              },
+            };
+          }),
       };
     }
 
@@ -697,10 +923,21 @@ function buildDataSourceHandle(
     return { type: 'FeatureCollection', features: out };
   };
 
+  const applyColorToEntity = (ent: Entity, st: EntityOriginalState, col: Color) => {
+    if (ent.point) st.basePointColor = col.clone();
+    if (ent.billboard) st.baseBillboardColor = col.clone();
+    if (ent.polyline) st.basePolylineColor = col.clone();
+    if (ent.polygon) {
+      st.basePolygonColor = col.withAlpha(0.28);
+      st.basePolygonOutlineColor = col.clone();
+    }
+  };
+
   return {
     kind: 'datasource',
     dataSource: ds,
     featureCount: entitiesSnapshot.filter((e) => hasRenderableGeometry(e)).length,
+    geomStats,
     subLayers,
     setVisible(visible: boolean) {
       isMasterVisible = visible;
@@ -716,6 +953,77 @@ function buildDataSourceHandle(
       if (visible) hiddenSubLayers.clear();
       else subLayers.forEach((s) => hiddenSubLayers.add(s.name));
       applyVisibility();
+    },
+    setSubLayerColor(subLayerName: string, hexColor: string) {
+      const norm = normalizeCssColorHex(hexColor);
+      if (!norm) return;
+      let col: Color;
+      try {
+        col = Color.fromCssColorString(norm);
+      } catch {
+        return;
+      }
+      subLayerColorOverrides.set(subLayerName, norm);
+      for (const ent of ds.entities.values) {
+        const st = states.get(ent.id);
+        if (!st || st.subLayer !== subLayerName) continue;
+        applyColorToEntity(ent, st, col);
+      }
+      applyOpacity(currentOpacity);
+    },
+    setLayerColor(hexColor: string) {
+      const norm = normalizeCssColorHex(hexColor);
+      if (!norm) return;
+      let col: Color;
+      try {
+        col = Color.fromCssColorString(norm);
+      } catch {
+        return;
+      }
+      layerColorOverride = norm;
+      subLayerColorOverrides.clear();
+      for (const ent of ds.entities.values) {
+        const st = states.get(ent.id);
+        if (!st) continue;
+        applyColorToEntity(ent, st, col);
+      }
+      applyOpacity(currentOpacity);
+    },
+    resetColors() {
+      layerColorOverride = null;
+      subLayerColorOverrides.clear();
+      for (const ent of ds.entities.values) {
+        const st = states.get(ent.id);
+        if (!st) continue;
+        if (st.origPointColor) st.basePointColor = st.origPointColor.clone();
+        if (st.origBillboardColor) st.baseBillboardColor = st.origBillboardColor.clone();
+        if (st.origPolylineColor) st.basePolylineColor = st.origPolylineColor.clone();
+        if (st.origPolygonColor) st.basePolygonColor = st.origPolygonColor.clone();
+        if (st.origPolygonOutlineColor) st.basePolygonOutlineColor = st.origPolygonOutlineColor.clone();
+        if (st.origLabelColor) st.baseLabelColor = st.origLabelColor.clone();
+      }
+      applyOpacity(currentOpacity);
+    },
+    setLineWidth(width: number) {
+      const w = Math.max(0.5, Math.min(10, width));
+      for (const ent of ds.entities.values) {
+        if (ent.polyline) ent.polyline.width = new ConstantProperty(w);
+      }
+    },
+    setPointSize(size: number) {
+      const s = Math.max(2, Math.min(24, size));
+      for (const ent of ds.entities.values) {
+        if (ent.point) ent.point.pixelSize = new ConstantProperty(s);
+      }
+    },
+    setLabelsVisible(visible: boolean) {
+      labelsVisible = visible;
+      for (const ent of ds.entities.values) {
+        if (ent.label) ent.label.show = new ConstantProperty(visible);
+      }
+    },
+    flyToSubLayer(v: Viewer, subLayerName: string) {
+      flyToRectBounds(v, subLayerBounds.get(subLayerName));
     },
     setClampToGround: applyClamp,
     extractExportGeoJson,

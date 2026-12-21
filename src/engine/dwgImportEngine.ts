@@ -1,4 +1,5 @@
 import { createProjector, ensureClientEpsg } from './clientProjRegistry.ts';
+import { resolveCadColorHex } from './cadColors.ts';
 
 export type DwgProgressCallback = (pct: number, stage: string) => void;
 
@@ -33,38 +34,6 @@ const DWG_VERSION_LABELS: Record<string, string> = {
   AC1024: 'R2010',
   AC1027: 'R2013',
   AC1032: 'R2018+',
-};
-
-const ACI_BASE_COLORS: Record<number, string> = {
-  1: '#EF4444',
-  2: '#FACC15',
-  3: '#22C55E',
-  4: '#06B6D4',
-  5: '#3B82F6',
-  6: '#D946EF',
-  7: '#F8FAFC',
-  8: '#94A3B8',
-  9: '#CBD5E1',
-  10: '#EF4444',
-  30: '#F59E0B',
-  40: '#FBBF24',
-  50: '#EAB308',
-  60: '#84CC16',
-  70: '#22C55E',
-  90: '#10B981',
-  110: '#14B8A6',
-  130: '#06B6D4',
-  150: '#0EA5E9',
-  170: '#3B82F6',
-  190: '#6366F1',
-  210: '#A855F7',
-  230: '#EC4899',
-  250: '#334155',
-  251: '#475569',
-  252: '#64748B',
-  253: '#94A3B8',
-  254: '#CBD5E1',
-  255: '#F8FAFC',
 };
 
 interface Point3 {
@@ -127,57 +96,6 @@ export function detectDwgHeaderVersion(buffer: ArrayBuffer): { magic: string; la
   if (!/^AC10\d\d$/.test(magic)) return null;
   const label = DWG_VERSION_LABELS[magic] || magic;
   return { magic, label };
-}
-
-function rgbIntToHex(rgb: number | undefined): string | null {
-  if (typeof rgb !== 'number' || !Number.isFinite(rgb) || rgb <= 0) return null;
-  const masked = Math.floor(rgb) & 0xffffff;
-  if (masked === 0) return null;
-  return `#${masked.toString(16).padStart(6, '0')}`;
-}
-
-function aciToHex(index: number | undefined): string | null {
-  if (typeof index !== 'number' || !Number.isFinite(index)) return null;
-  const abs = Math.abs(Math.trunc(index));
-  if (abs === 0 || abs >= 256) return null;
-  if (ACI_BASE_COLORS[abs]) return ACI_BASE_COLORS[abs];
-  // Hue wheel approximation for extended ACI 10..249
-  if (abs >= 10 && abs <= 249) {
-    const hue = Math.round(((abs - 10) / 240) * 360);
-    const sat = 0.78;
-    const light = abs % 2 === 0 ? 0.58 : 0.44;
-    const c = (1 - Math.abs(2 * light - 1)) * sat;
-    const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
-    const m = light - c / 2;
-    let r = 0,
-      g = 0,
-      b = 0;
-    if (hue < 60) {
-      r = c;
-      g = x;
-    } else if (hue < 120) {
-      r = x;
-      g = c;
-    } else if (hue < 180) {
-      g = c;
-      b = x;
-    } else if (hue < 240) {
-      g = x;
-      b = c;
-    } else if (hue < 300) {
-      r = x;
-      b = c;
-    } else {
-      r = c;
-      b = x;
-    }
-    const toByte = (v: number) =>
-      Math.max(0, Math.min(255, Math.round((v + m) * 255)))
-        .toString(16)
-        .padStart(2, '0');
-    return `#${toByte(r)}${toByte(g)}${toByte(b)}`;
-  }
-  return null;
 }
 
 const WIN1252_REVERSE: Record<number, number> = {
@@ -507,10 +425,11 @@ export async function parseDwgBuffer(
   const layerEntries = db.tables?.LAYER?.entries || [];
   for (const entry of layerEntries) {
     const name = String(entry.name || '0');
-    const colorHex =
-      rgbIntToHex(entry.color as number | undefined) ||
-      aciToHex(entry.colorIndex as number | undefined) ||
-      '#06B6D4';
+    const colorHex = resolveCadColorHex({
+      entityRgb: entry.color as number | undefined,
+      entityAci: entry.colorIndex as number | undefined,
+      fallback: '#06B6D4',
+    });
     layerMap.set(name, {
       colorHex,
       off: Boolean(entry.off),
@@ -569,16 +488,18 @@ export async function parseDwgBuffer(
     rawFeatures.push({ type, coords: finalCoords, props });
   };
 
-  const resolveColor = (ent: Record<string, unknown>, layerName: string): string => {
-    const colorIdx = typeof ent.colorIndex === 'number' ? ent.colorIndex : undefined;
-    // 256 = BYLAYER, 0 = BYBLOCK
-    if (colorIdx !== undefined && colorIdx !== 0 && colorIdx !== 256) {
-      const byAci = aciToHex(colorIdx);
-      if (byAci) return byAci;
-    }
-    const byRgb = rgbIntToHex(ent.color as number | undefined);
-    if (byRgb && colorIdx !== 256) return byRgb;
-    return layerMap.get(layerName)?.colorHex || '#06B6D4';
+  const resolveColor = (
+    ent: Record<string, unknown>,
+    layerName: string,
+    parentBlockColor: string | null = null
+  ): string => {
+    return resolveCadColorHex({
+      entityRgb: ent.color as number | undefined,
+      entityAci: ent.colorIndex as number | undefined,
+      layerHex: layerMap.get(layerName)?.colorHex,
+      blockHex: parentBlockColor,
+      fallback: '#06B6D4',
+    });
   };
 
   const compactPropsMode = sourceEntities.length > 50000;
@@ -610,7 +531,8 @@ export async function parseDwgBuffer(
     stack: Transform2D[],
     parentLayer: string | null,
     visitedBlocks: Set<string>,
-    depth: number
+    depth: number,
+    parentBlockColor: string | null = null
   ) => {
     if (rawFeatures.length >= maxFeatures) return;
     if (ent.isVisible === false) return;
@@ -618,7 +540,7 @@ export async function parseDwgBuffer(
     const entType = String(ent.type || '').toUpperCase();
     const rawLayer = String(ent.layer || parentLayer || '0');
     const layerName = rawLayer === '0' && parentLayer ? parentLayer : rawLayer;
-    const stroke = resolveColor(ent, layerName);
+    const stroke = resolveColor(ent, layerName, parentBlockColor);
 
     if (entType === 'POINT') {
       const p = asPoint3(ent.position);
@@ -966,7 +888,7 @@ export async function parseDwgBuffer(
           };
           const nextStack = [...stack, nextTransform];
           for (const child of blk.entities) {
-            convertEntity(child, nextStack, layerName, nextVisited, depth + 1);
+            convertEntity(child, nextStack, layerName, nextVisited, depth + 1, stroke);
             if (rawFeatures.length >= maxFeatures) return;
           }
         }

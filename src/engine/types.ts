@@ -92,6 +92,7 @@ export interface LayerSubItem {
   name: string;
   count: number;
   color?: string;
+  originalColor?: string;
   visible: boolean;
 }
 
@@ -105,6 +106,11 @@ export interface ActiveVectorLayer {
   clampedToGround?: boolean;
   isRasterOverlay?: boolean;
   subLayers?: LayerSubItem[];
+  overrideColor?: string;
+  lineWidth?: number;
+  pointSize?: number;
+  showLabels?: boolean;
+  geomStats?: { points: number; lines: number; polygons: number };
   canExport?: boolean;
   attribution: string;
   license: string;
