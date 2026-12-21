@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Cartesian2,
   Cartesian3,
@@ -19,6 +19,12 @@ import {
   type Entity,
   type ImageryLayer,
 } from 'cesium';
+import { Check, Trash2, Undo2, X } from 'lucide-react';
+import {
+  cartesianToDrawnCoord,
+  computeDrawnFeatureMetrics,
+  makeMidpointCoord,
+} from '../engine/coordinateFormats.ts';
 import { instantiateImageryProvider } from '../engine/providers/imageryRegistry.ts';
 import { instantiateTerrainProvider } from '../engine/providers/terrainRegistry.ts';
 import {
@@ -28,6 +34,9 @@ import {
   sampleElevationProfile,
 } from '../engine/surveyAnalysis.ts';
 import type {
+  CoordinatePointInfo,
+  DrawnCoord,
+  DrawnFeature,
   ElevationProfilePoint,
   ElevationProfileResult,
   ImageryProviderConfig,
@@ -55,12 +64,23 @@ interface CesiumViewportProps {
   surveyTool: SurveyToolMode;
   clearSurveySignal: number;
   hoveredProfilePoint: ElevationProfilePoint | null;
+  drawnFeatures: DrawnFeature[];
+  selectedDrawnId: string | null;
+  selectedVertexIndex: number | null;
+  drawColor: string;
+  coordinatePoint: CoordinatePointInfo | null;
   onViewerReady: (viewer: Viewer) => void;
   onTelemetryChange: (telemetry: LiveTelemetry) => void;
   onProbeResult: (result: ProbeResult | null) => void;
   onMeasurementResult: (result: MeasurementResult | null) => void;
   onProfileResult: (result: ElevationProfileResult | null) => void;
   onFeatureSelected: (feature: SelectedFeatureInfo | null) => void;
+  onCoordinatePicked: (coord: CoordinatePointInfo | null) => void;
+  onDrawnFeatureCreate: (type: DrawnFeature['type'], coords: DrawnCoord[]) => void;
+  onDrawnFeatureUpdate: (id: string, coords: DrawnCoord[]) => void;
+  onDrawnFeatureSelect: (id: string | null, vertexIndex?: number | null) => void;
+  onDrawnFeatureDelete: (id: string) => void;
+  onFinishEditMode: () => void;
   onError: (message: string) => void;
 }
 
@@ -131,25 +151,400 @@ export function CesiumViewport({
   surveyTool,
   clearSurveySignal,
   hoveredProfilePoint,
+  drawnFeatures,
+  selectedDrawnId,
+  selectedVertexIndex,
+  drawColor,
+  coordinatePoint,
   onViewerReady,
   onTelemetryChange,
   onProbeResult,
   onMeasurementResult,
   onProfileResult,
   onFeatureSelected,
+  onCoordinatePicked,
+  onDrawnFeatureCreate,
+  onDrawnFeatureUpdate,
+  onDrawnFeatureSelect,
+  onDrawnFeatureDelete,
+  onFinishEditMode,
   onError,
 }: CesiumViewportProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewerRef = useRef<Viewer | null>(null);
   const baseImageryLayerRef = useRef<ImageryLayer | null>(null);
   const surveyDsRef = useRef<CustomDataSource | null>(null);
+  const drawDsRef = useRef<CustomDataSource | null>(null);
+  const draftDsRef = useRef<CustomDataSource | null>(null);
+  const coordPinDsRef = useRef<CustomDataSource | null>(null);
   const hoverMarkerRef = useRef<Entity | null>(null);
+
   const surveyPointsRef = useRef<Cartesian3[]>([]);
+  const draftCoordsRef = useRef<DrawnCoord[]>([]);
+  const hoverDraftCartesianRef = useRef<Cartesian3 | null>(null);
+  const dragStateRef = useRef<{
+    featureId: string;
+    vertexIndex: number;
+    liveCoords: DrawnCoord[];
+  } | null>(null);
+
   const surveyToolRef = useRef<SurveyToolMode>(surveyTool);
-  const [webglLost, setWebglLost] = useState(false);
-  const [initError, setInitError] = useState<string | null>(null);
+  const drawnFeaturesRef = useRef<DrawnFeature[]>(drawnFeatures);
+  const selectedDrawnIdRef = useRef<string | null>(selectedDrawnId);
+  const selectedVertexIndexRef = useRef<number | null>(selectedVertexIndex);
+  const drawColorRef = useRef<string>(drawColor);
+
+  const callbacksRef = useRef({
+    onTelemetryChange,
+    onProbeResult,
+    onMeasurementResult,
+    onProfileResult,
+    onFeatureSelected,
+    onCoordinatePicked,
+    onDrawnFeatureCreate,
+    onDrawnFeatureUpdate,
+    onDrawnFeatureSelect,
+  });
+  callbacksRef.current = {
+    onTelemetryChange,
+    onProbeResult,
+    onMeasurementResult,
+    onProfileResult,
+    onFeatureSelected,
+    onCoordinatePicked,
+    onDrawnFeatureCreate,
+    onDrawnFeatureUpdate,
+    onDrawnFeatureSelect,
+  };
 
   surveyToolRef.current = surveyTool;
+  drawnFeaturesRef.current = drawnFeatures;
+  selectedDrawnIdRef.current = selectedDrawnId;
+  selectedVertexIndexRef.current = selectedVertexIndex;
+  drawColorRef.current = drawColor;
+
+  const [webglLost, setWebglLost] = useState(false);
+  const [initError, setInitError] = useState<string | null>(null);
+  const [draftCount, setDraftCount] = useState(0);
+
+  const redrawDraftGraphics = useCallback(() => {
+    const ds = draftDsRef.current;
+    if (!ds) return;
+    ds.entities.removeAll();
+
+    const coords = draftCoordsRef.current;
+    const tool = surveyToolRef.current;
+    if (coords.length === 0) return;
+
+    const color = Color.fromCssColorString(drawColorRef.current || '#06B6D4');
+    const positions = coords.map((c) => Cartesian3.fromDegrees(c.lon, c.lat, c.elev || 0));
+    const hoverPos = hoverDraftCartesianRef.current;
+
+    for (let i = 0; i < positions.length; i++) {
+      ds.entities.add({
+        position: positions[i],
+        point: {
+          pixelSize: 9,
+          color,
+          outlineColor: Color.WHITE,
+          outlineWidth: 2,
+          heightReference: HeightReference.CLAMP_TO_GROUND,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+        label: {
+          text: `${i + 1}`,
+          font: '600 10px "IBM Plex Mono", monospace',
+          fillColor: Color.WHITE,
+          showBackground: true,
+          backgroundColor: Color.fromCssColorString('#090C10').withAlpha(0.85),
+          pixelOffset: new Cartesian2(0, -16),
+          heightReference: HeightReference.CLAMP_TO_GROUND,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+      });
+    }
+
+    const previewPositions =
+      hoverPos && (tool === 'draw-line' || tool === 'draw-polygon')
+        ? [...positions, hoverPos]
+        : positions;
+
+    if (previewPositions.length >= 2) {
+      const linePts =
+        tool === 'draw-polygon' && previewPositions.length >= 3
+          ? [...previewPositions, previewPositions[0]]
+          : previewPositions;
+      ds.entities.add({
+        polyline: {
+          positions: linePts,
+          width: 3,
+          material: color,
+          clampToGround: true,
+        },
+      });
+    }
+
+    if (tool === 'draw-polygon' && previewPositions.length >= 3) {
+      ds.entities.add({
+        polygon: {
+          hierarchy: new PolygonHierarchy(previewPositions),
+          material: color.withAlpha(0.24),
+        },
+      });
+    }
+  }, []);
+
+  const redrawDrawnFeatures = useCallback(
+    (featuresOverride?: DrawnFeature[], selectedIdOverride?: string | null, selectedVertOverride?: number | null) => {
+      const ds = drawDsRef.current;
+      if (!ds) return;
+      ds.entities.removeAll();
+
+      const list = featuresOverride ?? drawnFeaturesRef.current;
+      const selId = selectedIdOverride !== undefined ? selectedIdOverride : selectedDrawnIdRef.current;
+      const selVert =
+        selectedVertOverride !== undefined ? selectedVertOverride : selectedVertexIndexRef.current;
+      const isEditMode = surveyToolRef.current === 'edit';
+
+      for (const f of list) {
+        if (!f.visible || f.coords.length === 0) continue;
+        const isSelected = selId === f.id;
+        const baseColor = Color.fromCssColorString(f.color || '#06B6D4');
+        const activeColor = isSelected ? Color.fromCssColorString('#F59E0B') : baseColor;
+        const positions = f.coords.map((c) => Cartesian3.fromDegrees(c.lon, c.lat, c.elev || 0));
+
+        const attachMeta = (entity: Entity) => {
+          const metrics = computeDrawnFeatureMetrics(f.type, f.coords);
+          const customProps: Record<string, string | number | boolean | null> = {
+            type: f.type,
+            layer: f.layer,
+            vertices: f.coords.length,
+            ...(metrics.lengthMeters !== undefined ? { length_m: metrics.lengthMeters } : {}),
+            ...(metrics.areaSqMeters !== undefined ? { area_m2: metrics.areaSqMeters } : {}),
+            ...(f.notes ? { notes: f.notes } : {}),
+          };
+          (
+            entity as Entity & {
+              drawnFeatureId?: string;
+              customProperties?: Record<string, string | number | boolean | null>;
+            }
+          ).drawnFeatureId = f.id;
+          (
+            entity as Entity & {
+              customProperties?: Record<string, string | number | boolean | null>;
+            }
+          ).customProperties = customProps;
+        };
+
+        if (f.type === 'point') {
+          const ent = ds.entities.add({
+            id: `drawn-${f.id}`,
+            name: f.name,
+            position: positions[0],
+            point: {
+              pixelSize: isSelected ? 13 : 10,
+              color: activeColor,
+              outlineColor: Color.fromCssColorString('#090C10'),
+              outlineWidth: 2.5,
+              heightReference: HeightReference.CLAMP_TO_GROUND,
+              disableDepthTestDistance: Number.POSITIVE_INFINITY,
+            },
+            label: {
+              text: f.name,
+              font: '600 11px "Plus Jakarta Sans", sans-serif',
+              fillColor: Color.WHITE,
+              showBackground: true,
+              backgroundColor: Color.fromCssColorString('#090C10').withAlpha(0.84),
+              pixelOffset: new Cartesian2(0, -18),
+              heightReference: HeightReference.CLAMP_TO_GROUND,
+              disableDepthTestDistance: Number.POSITIVE_INFINITY,
+            },
+          });
+          attachMeta(ent);
+        } else if (f.type === 'line' && positions.length >= 2) {
+          const ent = ds.entities.add({
+            id: `drawn-${f.id}`,
+            name: f.name,
+            polyline: {
+              positions,
+              width: isSelected ? 4.5 : 3,
+              material: activeColor,
+              clampToGround: true,
+            },
+          });
+          attachMeta(ent);
+        } else if (f.type === 'polygon' && positions.length >= 3) {
+          const ent = ds.entities.add({
+            id: `drawn-${f.id}`,
+            name: f.name,
+            polygon: {
+              hierarchy: new PolygonHierarchy(positions),
+              material: activeColor.withAlpha(isSelected ? 0.34 : 0.24),
+            },
+          });
+          attachMeta(ent);
+
+          const borderEnt = ds.entities.add({
+            id: `drawn-border-${f.id}`,
+            name: f.name,
+            polyline: {
+              positions: [...positions, positions[0]],
+              width: isSelected ? 3.5 : 2.5,
+              material: activeColor,
+              clampToGround: true,
+            },
+          });
+          attachMeta(borderEnt);
+
+          // Centroid label
+          const avgLon = f.coords.reduce((s, c) => s + c.lon, 0) / f.coords.length;
+          const avgLat = f.coords.reduce((s, c) => s + c.lat, 0) / f.coords.length;
+          const lblEnt = ds.entities.add({
+            id: `drawn-label-${f.id}`,
+            name: f.name,
+            position: Cartesian3.fromDegrees(avgLon, avgLat, 0),
+            label: {
+              text: f.name,
+              font: '600 11px "Plus Jakarta Sans", sans-serif',
+              fillColor: Color.WHITE,
+              showBackground: true,
+              backgroundColor: Color.fromCssColorString('#090C10').withAlpha(0.75),
+              heightReference: HeightReference.CLAMP_TO_GROUND,
+              disableDepthTestDistance: Number.POSITIVE_INFINITY,
+            },
+          });
+          attachMeta(lblEnt);
+        }
+
+        // Render interactive vertex & midpoint handles when selected in edit mode
+        if (isEditMode && isSelected) {
+          for (let i = 0; i < f.coords.length; i++) {
+            const c = f.coords[i];
+            const isVertSelected = selVert === i;
+            const handleEnt = ds.entities.add({
+              id: `handle-${f.id}-${i}`,
+              position: Cartesian3.fromDegrees(c.lon, c.lat, c.elev || 0),
+              point: {
+                pixelSize: isVertSelected ? 15 : 12,
+                color: isVertSelected ? Color.fromCssColorString('#EF4444') : Color.WHITE,
+                outlineColor: Color.fromCssColorString('#F59E0B'),
+                outlineWidth: 3,
+                heightReference: HeightReference.CLAMP_TO_GROUND,
+                disableDepthTestDistance: Number.POSITIVE_INFINITY,
+              },
+              label: {
+                text: `V${i + 1}`,
+                font: '600 9px "IBM Plex Mono", monospace',
+                fillColor: Color.fromCssColorString('#090C10'),
+                showBackground: true,
+                backgroundColor: Color.fromCssColorString('#F59E0B'),
+                pixelOffset: new Cartesian2(0, -18),
+                heightReference: HeightReference.CLAMP_TO_GROUND,
+                disableDepthTestDistance: Number.POSITIVE_INFINITY,
+              },
+            });
+            (
+              handleEnt as Entity & {
+                drawnHandle?: { featureId: string; vertexIndex: number };
+              }
+            ).drawnHandle = { featureId: f.id, vertexIndex: i };
+          }
+
+          // Midpoint "+" insert handles for lines & polygons
+          if (f.type === 'line' || f.type === 'polygon') {
+            const segCount = f.type === 'polygon' ? f.coords.length : f.coords.length - 1;
+            for (let i = 0; i < segCount; i++) {
+              const a = f.coords[i];
+              const b = f.coords[(i + 1) % f.coords.length];
+              const mid = makeMidpointCoord(a, b);
+              const midEnt = ds.entities.add({
+                id: `mid-${f.id}-${i}`,
+                position: Cartesian3.fromDegrees(mid.lon, mid.lat, mid.elev || 0),
+                point: {
+                  pixelSize: 10,
+                  color: Color.fromCssColorString('#06B6D4').withAlpha(0.85),
+                  outlineColor: Color.WHITE,
+                  outlineWidth: 1.5,
+                  heightReference: HeightReference.CLAMP_TO_GROUND,
+                  disableDepthTestDistance: Number.POSITIVE_INFINITY,
+                },
+                label: {
+                  text: '+',
+                  font: '700 11px "IBM Plex Mono", monospace',
+                  fillColor: Color.WHITE,
+                  pixelOffset: new Cartesian2(0, -1),
+                  heightReference: HeightReference.CLAMP_TO_GROUND,
+                  disableDepthTestDistance: Number.POSITIVE_INFINITY,
+                },
+              });
+              (
+                midEnt as Entity & {
+                  drawnMidpoint?: { featureId: string; insertAfter: number; coord: DrawnCoord };
+                }
+              ).drawnMidpoint = { featureId: f.id, insertAfter: i, coord: mid };
+            }
+          }
+        }
+      }
+    },
+    []
+  );
+
+  const commitDraft = useCallback(() => {
+    const tool = surveyToolRef.current;
+    const coords = draftCoordsRef.current;
+    if (tool === 'draw-line' && coords.length >= 2) {
+      callbacksRef.current.onDrawnFeatureCreate('line', coords);
+      draftCoordsRef.current = [];
+      hoverDraftCartesianRef.current = null;
+      setDraftCount(0);
+      redrawDraftGraphics();
+    } else if (tool === 'draw-polygon' && coords.length >= 3) {
+      callbacksRef.current.onDrawnFeatureCreate('polygon', coords);
+      draftCoordsRef.current = [];
+      hoverDraftCartesianRef.current = null;
+      setDraftCount(0);
+      redrawDraftGraphics();
+    }
+  }, [redrawDraftGraphics]);
+
+  const undoDraftVertex = useCallback(() => {
+    if (draftCoordsRef.current.length === 0) return;
+    draftCoordsRef.current = draftCoordsRef.current.slice(0, -1);
+    setDraftCount(draftCoordsRef.current.length);
+    redrawDraftGraphics();
+  }, [redrawDraftGraphics]);
+
+  const cancelDraft = useCallback(() => {
+    draftCoordsRef.current = [];
+    hoverDraftCartesianRef.current = null;
+    setDraftCount(0);
+    redrawDraftGraphics();
+  }, [redrawDraftGraphics]);
+
+  // Keyboard shortcuts (Enter finishes drawing, Backspace removes last vertex, Escape cancels)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      if (surveyToolRef.current === 'draw-line' || surveyToolRef.current === 'draw-polygon') {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commitDraft();
+        } else if (e.key === 'Backspace' || e.key === 'z' || e.key === 'Z') {
+          if (draftCoordsRef.current.length > 0) {
+            e.preventDefault();
+            undoDraftVertex();
+          }
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          cancelDraft();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [cancelDraft, commitDraft, undoDraftVertex]);
 
   // Initialize independent CesiumJS Viewer once with WebGL fallback & safe error handling
   useEffect(() => {
@@ -183,8 +578,17 @@ export function CesiumViewport({
     });
 
     const surveyDs = new CustomDataSource('GeoSurvey Measurements');
+    const drawDs = new CustomDataSource('GeoSurvey Drawings');
+    const draftDs = new CustomDataSource('GeoSurvey Draft');
+    const coordPinDs = new CustomDataSource('GeoSurvey Coordinate Pin');
     viewer.dataSources.add(surveyDs);
+    viewer.dataSources.add(drawDs);
+    viewer.dataSources.add(draftDs);
+    viewer.dataSources.add(coordPinDs);
     surveyDsRef.current = surveyDs;
+    drawDsRef.current = drawDs;
+    draftDsRef.current = draftDs;
+    coordPinDsRef.current = coordPinDs;
 
     viewerRef.current = viewer;
     onViewerReady(viewer);
@@ -233,7 +637,7 @@ export function CesiumViewport({
             ? 'EPSG:4326 (2.5D)'
             : 'WGS84 / EPSG:4978';
 
-      onTelemetryChange({
+      callbacksRef.current.onTelemetryChange({
         cursorLat,
         cursorLon,
         cursorElev,
@@ -244,25 +648,117 @@ export function CesiumViewport({
       });
     };
 
+    const pickGlobeCartesian = (screenPos: Cartesian2): Cartesian3 | undefined => {
+      const ray = viewer.camera.getPickRay(screenPos);
+      const pos = ray ? viewer.scene.globe.pick(ray, viewer.scene) : undefined;
+      if (defined(pos)) return pos;
+      // Fallback to ellipsoid pick in 2D / high altitude when terrain tile isn't ready
+      return viewer.camera.pickEllipsoid(screenPos, Ellipsoid.WGS84);
+    };
+
+    const getReliableElevation = (carto: Cartographic): number => {
+      const h = viewer.scene.globe.getHeight(carto);
+      if (Number.isFinite(h)) return Number((h as number).toFixed(2));
+      return Number.isFinite(carto.height) ? Number(carto.height.toFixed(2)) : 0;
+    };
+
+    // Disable default double-click zoom while drawing so users can finish polylines/polygons cleanly
+    const defaultDblClick = viewer.screenSpaceEventHandler.getInputAction(
+      ScreenSpaceEventType.LEFT_DOUBLE_CLICK
+    );
+    viewer.screenSpaceEventHandler.setInputAction((e: { position: Cartesian2 }) => {
+      const tool = surveyToolRef.current;
+      if (tool === 'draw-line' || tool === 'draw-polygon') {
+        commitDraft();
+        return;
+      }
+      if (typeof defaultDblClick === 'function') {
+        (defaultDblClick as (arg: { position: Cartesian2 }) => void)(e);
+      }
+    }, ScreenSpaceEventType.LEFT_DOUBLE_CLICK);
+
+    // Drag start for vertex handles in Edit mode
+    handler.setInputAction((down: { position: Cartesian2 }) => {
+      if (surveyToolRef.current !== 'edit') return;
+      const picked = viewer.scene.pick(down.position);
+      if (defined(picked) && picked.id) {
+        const ent = picked.id as Entity & {
+          drawnHandle?: { featureId: string; vertexIndex: number };
+        };
+        if (ent.drawnHandle) {
+          const feat = drawnFeaturesRef.current.find((f) => f.id === ent.drawnHandle!.featureId);
+          if (!feat) return;
+          dragStateRef.current = {
+            featureId: feat.id,
+            vertexIndex: ent.drawnHandle.vertexIndex,
+            liveCoords: feat.coords.map((c) => ({ ...c })),
+          };
+          callbacksRef.current.onDrawnFeatureSelect(feat.id, ent.drawnHandle.vertexIndex);
+          viewer.scene.screenSpaceCameraController.enableRotate = false;
+          viewer.scene.screenSpaceCameraController.enableTranslate = false;
+          viewer.scene.screenSpaceCameraController.enableTilt = false;
+        }
+      }
+    }, ScreenSpaceEventType.LEFT_DOWN);
+
+    // Mouse / touch move: vertex dragging, draft rubber-band preview, and telemetry
     handler.setInputAction((movement: { endPosition: Cartesian2 }) => {
+      if (dragStateRef.current) {
+        const pos = pickGlobeCartesian(movement.endPosition);
+        if (defined(pos)) {
+          const carto = Cartographic.fromCartesian(pos, Ellipsoid.WGS84);
+          const elev = getReliableElevation(carto);
+          const next = [...dragStateRef.current.liveCoords];
+          next[dragStateRef.current.vertexIndex] = {
+            lat: Number(CesiumMath.toDegrees(carto.latitude).toFixed(7)),
+            lon: Number(CesiumMath.toDegrees(carto.longitude).toFixed(7)),
+            elev,
+          };
+          dragStateRef.current.liveCoords = next;
+          const patched = drawnFeaturesRef.current.map((f) =>
+            f.id === dragStateRef.current!.featureId ? { ...f, coords: next } : f
+          );
+          redrawDrawnFeatures(patched, dragStateRef.current.featureId, dragStateRef.current.vertexIndex);
+        }
+        return;
+      }
+
+      const tool = surveyToolRef.current;
+      if ((tool === 'draw-line' || tool === 'draw-polygon') && draftCoordsRef.current.length > 0) {
+        const pos = pickGlobeCartesian(movement.endPosition);
+        if (defined(pos)) {
+          hoverDraftCartesianRef.current = pos;
+          redrawDraftGraphics();
+        }
+      }
+
       const now = performance.now();
       if (now - lastMoveTs < 45) return;
       lastMoveTs = now;
 
-      const ray = viewer.camera.getPickRay(movement.endPosition);
-      const pickedPos = ray ? viewer.scene.globe.pick(ray, viewer.scene) : undefined;
+      const pickedPos = pickGlobeCartesian(movement.endPosition);
       if (defined(pickedPos)) {
         const carto = Cartographic.fromCartesian(pickedPos, Ellipsoid.WGS84);
-        const h = viewer.scene.globe.getHeight(carto);
         emitTelemetry(
           CesiumMath.toDegrees(carto.latitude),
           CesiumMath.toDegrees(carto.longitude),
-          Number.isFinite(h) ? Number((h as number).toFixed(1)) : Number(carto.height.toFixed(1))
+          getReliableElevation(carto)
         );
       } else {
         emitTelemetry(null, null, null);
       }
     }, ScreenSpaceEventType.MOUSE_MOVE);
+
+    // Drag end: commit moved vertex with updated elevation & metrics
+    handler.setInputAction(() => {
+      if (!dragStateRef.current) return;
+      const finished = dragStateRef.current;
+      dragStateRef.current = null;
+      viewer.scene.screenSpaceCameraController.enableRotate = true;
+      viewer.scene.screenSpaceCameraController.enableTranslate = true;
+      viewer.scene.screenSpaceCameraController.enableTilt = true;
+      callbacksRef.current.onDrawnFeatureUpdate(finished.featureId, finished.liveCoords);
+    }, ScreenSpaceEventType.LEFT_UP);
 
     const removeCamListener = viewer.camera.changed.addEventListener(() => {
       emitTelemetry(null, null, null);
@@ -326,31 +822,138 @@ export function CesiumViewport({
     handler.setInputAction(async (click: { position: Cartesian2 }) => {
       const tool = surveyToolRef.current;
 
+      // EDIT MODE: select vertex, insert midpoint, or select drawn feature
+      if (tool === 'edit') {
+        const picked = viewer.scene.pick(click.position);
+        if (defined(picked) && picked.id) {
+          const ent = picked.id as Entity & {
+            drawnHandle?: { featureId: string; vertexIndex: number };
+            drawnMidpoint?: { featureId: string; insertAfter: number; coord: DrawnCoord };
+            drawnFeatureId?: string;
+          };
+          if (ent.drawnHandle) {
+            callbacksRef.current.onDrawnFeatureSelect(ent.drawnHandle.featureId, ent.drawnHandle.vertexIndex);
+            const feat = drawnFeaturesRef.current.find((f) => f.id === ent.drawnHandle!.featureId);
+            const c = feat?.coords[ent.drawnHandle.vertexIndex];
+            if (c) {
+              callbacksRef.current.onCoordinatePicked({
+                lat: c.lat,
+                lon: c.lon,
+                elevation: c.elev,
+                label: `${feat!.name} — V${ent.drawnHandle.vertexIndex + 1}`,
+              });
+            }
+            return;
+          }
+          if (ent.drawnMidpoint) {
+            const { featureId, insertAfter, coord } = ent.drawnMidpoint;
+            const feat = drawnFeaturesRef.current.find((f) => f.id === featureId);
+            if (feat) {
+              const nextCoords = [...feat.coords];
+              nextCoords.splice(insertAfter + 1, 0, coord);
+              callbacksRef.current.onDrawnFeatureUpdate(featureId, nextCoords);
+              callbacksRef.current.onDrawnFeatureSelect(featureId, insertAfter + 1);
+            }
+            return;
+          }
+          if (ent.drawnFeatureId) {
+            callbacksRef.current.onDrawnFeatureSelect(ent.drawnFeatureId, null);
+            return;
+          }
+        }
+        callbacksRef.current.onDrawnFeatureSelect(null, null);
+        return;
+      }
+
+      // INSPECT MODE: show feature attributes AND multi-format coordinates for drawn points/clicked globe
       if (tool === 'none') {
         const picked = viewer.scene.pick(click.position);
         if (defined(picked) && picked.id) {
-          const ent = picked.id as Entity & { customProperties?: Record<string, string | number | boolean | null> };
+          const ent = picked.id as Entity & {
+            drawnFeatureId?: string;
+            customProperties?: Record<string, string | number | boolean | null>;
+          };
+          if (ent.drawnFeatureId) {
+            const feat = drawnFeaturesRef.current.find((f) => f.id === ent.drawnFeatureId);
+            callbacksRef.current.onDrawnFeatureSelect(ent.drawnFeatureId, feat?.type === 'point' ? 0 : null);
+            if (feat && feat.type === 'point' && feat.coords[0]) {
+              callbacksRef.current.onCoordinatePicked({
+                lat: feat.coords[0].lat,
+                lon: feat.coords[0].lon,
+                elevation: feat.coords[0].elev,
+                label: feat.name,
+              });
+            }
+          }
           if (ent.customProperties) {
-            onFeatureSelected({
+            callbacksRef.current.onFeatureSelected({
               title: ent.name || 'Surveyed Feature',
               properties: ent.customProperties,
             });
             return;
           }
         }
-        onFeatureSelected(null);
+        callbacksRef.current.onFeatureSelected(null);
         return;
       }
 
-      const ray = viewer.camera.getPickRay(click.position);
-      const cartesian = ray ? viewer.scene.globe.pick(ray, viewer.scene) : undefined;
+      const cartesian = pickGlobeCartesian(click.position);
       if (!defined(cartesian)) return;
 
+      // COORDINATES MODE: sample exact elevation + slope/aspect & display all formats
+      if (tool === 'coords') {
+        const res = await probeLocationTerrain(viewer, cartesian);
+        callbacksRef.current.onCoordinatePicked({
+          lat: res.lat,
+          lon: res.lon,
+          elevation: res.elevation,
+          slopeDeg: res.slopeDeg,
+          aspectDeg: res.aspectDeg,
+        });
+        return;
+      }
+
+      // DRAW POINT: single click saves point & displays multi-format coordinates
+      if (tool === 'draw-point') {
+        const probe = await probeLocationTerrain(viewer, cartesian);
+        const coord: DrawnCoord = {
+          lat: Number(probe.lat.toFixed(7)),
+          lon: Number(probe.lon.toFixed(7)),
+          elev: probe.elevation,
+        };
+        callbacksRef.current.onDrawnFeatureCreate('point', [coord]);
+        callbacksRef.current.onCoordinatePicked({
+          lat: coord.lat,
+          lon: coord.lon,
+          elevation: coord.elev,
+          slopeDeg: probe.slopeDeg,
+          aspectDeg: probe.aspectDeg,
+        });
+        return;
+      }
+
+      // DRAW LINE / POLYGON: append vertices to active draft
+      if (tool === 'draw-line' || tool === 'draw-polygon') {
+        const coord = cartesianToDrawnCoord(cartesian, getReliableElevation(Cartographic.fromCartesian(cartesian, Ellipsoid.WGS84)));
+        draftCoordsRef.current = [...draftCoordsRef.current, coord];
+        setDraftCount(draftCoordsRef.current.length);
+        redrawDraftGraphics();
+        return;
+      }
+
+      // PROBE: run existing terrain analysis AND show multi-format coordinates
       if (tool === 'probe') {
         surveyPointsRef.current = [cartesian];
         redrawSurveyGraphics();
         const res = await probeLocationTerrain(viewer, cartesian);
-        onProbeResult(res);
+        callbacksRef.current.onProbeResult(res);
+        callbacksRef.current.onCoordinatePicked({
+          lat: res.lat,
+          lon: res.lon,
+          elevation: res.elevation,
+          slopeDeg: res.slopeDeg,
+          aspectDeg: res.aspectDeg,
+        });
         return;
       }
 
@@ -359,13 +962,13 @@ export function CesiumViewport({
 
       if (tool === 'distance' && surveyPointsRef.current.length >= 2) {
         const res = await computeDistanceSurvey(viewer, surveyPointsRef.current);
-        onMeasurementResult(res);
+        callbacksRef.current.onMeasurementResult(res);
       } else if (tool === 'area' && surveyPointsRef.current.length >= 3) {
         const res = await computeAreaSurvey(viewer, surveyPointsRef.current);
-        onMeasurementResult(res);
+        callbacksRef.current.onMeasurementResult(res);
       } else if (tool === 'profile' && surveyPointsRef.current.length >= 2) {
         const res = await sampleElevationProfile(viewer, surveyPointsRef.current, 56);
-        onProfileResult(res);
+        callbacksRef.current.onProfileResult(res);
       }
     }, ScreenSpaceEventType.LEFT_CLICK);
 
@@ -383,6 +986,45 @@ export function CesiumViewport({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Re-render saved drawn features whenever features, selection, or tool changes
+  useEffect(() => {
+    redrawDrawnFeatures(drawnFeatures, selectedDrawnId, selectedVertexIndex);
+  }, [drawnFeatures, selectedDrawnId, selectedVertexIndex, surveyTool, redrawDrawnFeatures]);
+
+  // Render active coordinate pin marker on the globe
+  useEffect(() => {
+    const ds = coordPinDsRef.current;
+    if (!ds) return;
+    ds.entities.removeAll();
+    if (!coordinatePoint) return;
+
+    ds.entities.add({
+      position: Cartesian3.fromDegrees(
+        coordinatePoint.lon,
+        coordinatePoint.lat,
+        coordinatePoint.elevation || 0
+      ),
+      point: {
+        pixelSize: 12,
+        color: Color.fromCssColorString('#22D3EE'),
+        outlineColor: Color.WHITE,
+        outlineWidth: 2.5,
+        heightReference: HeightReference.CLAMP_TO_GROUND,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
+      },
+      label: {
+        text: `${coordinatePoint.lat.toFixed(5)}°, ${coordinatePoint.lon.toFixed(5)}°`,
+        font: '600 10px "IBM Plex Mono", monospace',
+        fillColor: Color.fromCssColorString('#E0F2FE'),
+        showBackground: true,
+        backgroundColor: Color.fromCssColorString('#090C10').withAlpha(0.88),
+        pixelOffset: new Cartesian2(0, -20),
+        heightReference: HeightReference.CLAMP_TO_GROUND,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
+      },
+    });
+  }, [coordinatePoint]);
 
   // Switch Imagery Basemap dynamically at index 0 while preserving draped map overlays
   useEffect(() => {
@@ -446,12 +1088,18 @@ export function CesiumViewport({
     viewer.clock.currentTime = JulianDate.fromDate(now);
   }, [shadowsEnabled, sunHourUtc, terrainExaggeration]);
 
-  // Clear survey points when user resets or switches tool
+  // Clear temporary survey points & draft geometry when user resets or switches tool (keeps saved drawnFeatures!)
   useEffect(() => {
     surveyPointsRef.current = [];
+    draftCoordsRef.current = [];
+    hoverDraftCartesianRef.current = null;
+    setDraftCount(0);
     if (surveyDsRef.current) {
       surveyDsRef.current.entities.removeAll();
       hoverMarkerRef.current = null;
+    }
+    if (draftDsRef.current) {
+      draftDsRef.current.entities.removeAll();
     }
   }, [clearSurveySignal, surveyTool]);
 
@@ -481,12 +1129,115 @@ export function CesiumViewport({
     }
   }, [hoveredProfilePoint]);
 
+  const selectedFeatureObj =
+    selectedDrawnId ? drawnFeatures.find((f) => f.id === selectedDrawnId) || null : null;
+  const minVertsRequired = selectedFeatureObj?.type === 'polygon' ? 3 : selectedFeatureObj?.type === 'line' ? 2 : 1;
+  const canDeleteSelectedVertex =
+    Boolean(selectedFeatureObj) &&
+    selectedVertexIndex !== null &&
+    selectedFeatureObj!.type !== 'point' &&
+    selectedFeatureObj!.coords.length > minVertsRequired;
+
+  const isDraftTool = surveyTool === 'draw-line' || surveyTool === 'draw-polygon';
+  const minDraftReady = surveyTool === 'draw-polygon' ? 3 : 2;
+
   return (
     <div className="absolute inset-0 bg-[#06080C]">
       <div
         ref={containerRef}
         className={`w-full h-full ${surveyTool !== 'none' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'}`}
       />
+
+      {/* Mobile & Desktop Floating Action Bar for Active Drawing / Editing / Coords Mode */}
+      {(isDraftTool || surveyTool === 'edit' || surveyTool === 'coords') && (
+        <div className="absolute top-14 md:top-3 left-1/2 -translate-x-1/2 z-20 max-w-[94%] flex flex-wrap items-center justify-center gap-1.5 rounded-lg md:rounded-none border border-cyan-500/50 bg-[#0B0F15]/92 backdrop-blur-md px-2.5 py-1.5 text-[11px] text-slate-100 shadow-xl">
+          {surveyTool === 'coords' && (
+            <span className="text-cyan-300 font-medium whitespace-nowrap">{t.tapMapToGetCoords}</span>
+          )}
+
+          {isDraftTool && (
+            <>
+              <span className="text-slate-200 font-medium whitespace-nowrap">
+                {draftCount === 0
+                  ? surveyTool === 'draw-polygon'
+                    ? t.tapMapHintPoly
+                    : t.tapMapHintLine
+                  : `${draftCount} ${t.verticesCount}`}
+              </span>
+              {draftCount > 0 && (
+                <button
+                  type="button"
+                  onClick={undoDraftVertex}
+                  className="flex items-center gap-1 px-2 py-1 border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200"
+                >
+                  <Undo2 className="w-3 h-3" />
+                  <span>{t.undoVertex}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={draftCount < minDraftReady}
+                onClick={commitDraft}
+                className="flex items-center gap-1 px-2.5 py-1 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white font-medium"
+              >
+                <Check className="w-3 h-3" />
+                <span>{t.finishDrawing}</span>
+              </button>
+              {draftCount > 0 && (
+                <button
+                  type="button"
+                  onClick={cancelDraft}
+                  className="flex items-center gap-1 px-2 py-1 border border-slate-700 bg-slate-900 hover:text-rose-300 text-slate-300"
+                >
+                  <X className="w-3 h-3" />
+                  <span>{t.cancelDrawing}</span>
+                </button>
+              )}
+            </>
+          )}
+
+          {surveyTool === 'edit' && (
+            <>
+              <span className="text-amber-300 font-medium truncate max-w-[160px]">
+                {selectedFeatureObj ? selectedFeatureObj.name : t.editHintBar}
+              </span>
+              {canDeleteSelectedVertex && selectedFeatureObj && selectedVertexIndex !== null && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = selectedFeatureObj.coords.filter((_, idx) => idx !== selectedVertexIndex);
+                    onDrawnFeatureUpdate(selectedFeatureObj.id, next);
+                    onDrawnFeatureSelect(selectedFeatureObj.id, null);
+                  }}
+                  className="flex items-center gap-1 px-2 py-1 border border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>{t.deleteVertex}</span>
+                </button>
+              )}
+              {selectedFeatureObj && (
+                <button
+                  type="button"
+                  onClick={() => onDrawnFeatureDelete(selectedFeatureObj.id)}
+                  className="flex items-center gap-1 px-2 py-1 border border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>{t.deleteFeature}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onFinishEditMode}
+                className="flex items-center gap-1 px-2.5 py-1 bg-amber-600 hover:bg-amber-500 text-white font-medium"
+              >
+                <Check className="w-3 h-3" />
+                <span>{t.doneEditing}</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
       {initError && (
         <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#090C10]/95 p-6 text-slate-200">
           <div className="max-w-md border border-slate-700 bg-[#11161E] p-6 space-y-2">

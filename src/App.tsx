@@ -20,6 +20,7 @@ import {
   Layers,
   Minus,
   Mountain,
+  MousePointerClick,
   Plus,
   Ruler,
   Search,
@@ -27,12 +28,20 @@ import {
   X,
 } from 'lucide-react';
 import { CesiumViewport } from './components/CesiumViewport.tsx';
+import { CoordinateCard } from './components/CoordinateCard.tsx';
 import { DrawerLocalStore } from './components/DrawerLocalStore.tsx';
 import { DrawerPipeline } from './components/DrawerPipeline.tsx';
 import { DrawerProviders } from './components/DrawerProviders.tsx';
 import { DrawerSurvey } from './components/DrawerSurvey.tsx';
 import { ElevationProfileChart } from './components/ElevationProfileChart.tsx';
 import { checkBackendAvailable, safeFetchJson } from './engine/apiClient.ts';
+import {
+  computeDrawnFeatureMetrics,
+  exportDrawnFeaturesToCsv,
+  exportDrawnFeaturesToDxf,
+  exportDrawnFeaturesToGeoJson,
+  triggerTextDownload,
+} from './engine/coordinateFormats.ts';
 import {
   deleteClientDataset,
   getClientDatasetBlob,
@@ -51,6 +60,9 @@ import type {
   Active3DTilesLayer,
   ActiveVectorLayer,
   CompiledTerrainDataset,
+  CoordinatePointInfo,
+  DrawnCoord,
+  DrawnFeature,
   ElevationProfilePoint,
   ElevationProfileResult,
   ImageryProviderConfig,
@@ -163,6 +175,47 @@ export default function App() {
   const [hoveredProfilePoint, setHoveredProfilePoint] = useState<ElevationProfilePoint | null>(null);
   const [selectedFeature, setSelectedFeature] = useState<SelectedFeatureInfo | null>(null);
 
+  // Persistent offline surveying drawings & multi-format coordinate inspector state
+  const [drawnFeatures, setDrawnFeatures] = useState<DrawnFeature[]>(() => {
+    try {
+      const raw = localStorage.getItem('geosurvey_drawn_features_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed as DrawnFeature[];
+      }
+    } catch {
+      // ignore corrupted storage
+    }
+    return [];
+  });
+  const [selectedDrawnId, setSelectedDrawnId] = useState<string | null>(null);
+  const [selectedVertexIndex, setSelectedVertexIndex] = useState<number | null>(null);
+  const [drawColor, setDrawColor] = useState<string>('#06B6D4');
+  const [coordinatePoint, setCoordinatePoint] = useState<CoordinatePointInfo | null>(null);
+  const [regionalCrs, setRegionalCrs] = useState<string>(() => {
+    try {
+      return localStorage.getItem('geosurvey_regional_crs_v1') || 'auto-utm';
+    } catch {
+      return 'auto-utm';
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('geosurvey_drawn_features_v1', JSON.stringify(drawnFeatures));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [drawnFeatures]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('geosurvey_regional_crs_v1', regionalCrs);
+    } catch {
+      // ignore storage errors
+    }
+  }, [regionalCrs]);
+
   const [telemetry, setTelemetry] = useState<LiveTelemetry>({
     cursorLat: null,
     cursorLon: null,
@@ -181,6 +234,155 @@ export default function App() {
   const showError = useCallback((msg: string) => {
     setToastError(msg);
   }, []);
+
+  const handleDrawnFeatureCreate = useCallback(
+    (type: DrawnFeature['type'], coords: DrawnCoord[], customName?: string) => {
+      const id = `feat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const nowIso = new Date().toISOString();
+      const metrics = computeDrawnFeatureMetrics(type, coords);
+      setDrawnFeatures((prev) => {
+        const sameTypeCount = prev.filter((f) => f.type === type).length + 1;
+        const defaultName =
+          customName ||
+          (locale === 'ar'
+            ? type === 'point'
+              ? `نقطة ${sameTypeCount}`
+              : type === 'line'
+                ? `خط ${sameTypeCount}`
+                : `مضلع ${sameTypeCount}`
+            : type === 'point'
+              ? `PT-${sameTypeCount}`
+              : type === 'line'
+                ? `Line-${sameTypeCount}`
+                : `Poly-${sameTypeCount}`);
+        const newFeat: DrawnFeature = {
+          id,
+          name: defaultName,
+          type,
+          color: drawColor,
+          layer: type === 'point' ? 'POINTS' : type === 'line' ? 'LINES' : 'POLYGONS',
+          coords,
+          visible: true,
+          lengthMeters: metrics.lengthMeters,
+          areaSqMeters: metrics.areaSqMeters,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        return [newFeat, ...prev];
+      });
+      setSelectedDrawnId(id);
+      setSelectedVertexIndex(type === 'point' ? 0 : null);
+    },
+    [drawColor, locale]
+  );
+
+  const handleDrawnFeatureUpdate = useCallback((id: string, coords: DrawnCoord[]) => {
+    const nowIso = new Date().toISOString();
+    setDrawnFeatures((prev) =>
+      prev.map((f) => {
+        if (f.id !== id) return f;
+        const metrics = computeDrawnFeatureMetrics(f.type, coords);
+        return {
+          ...f,
+          coords,
+          lengthMeters: metrics.lengthMeters,
+          areaSqMeters: metrics.areaSqMeters,
+          updatedAt: nowIso,
+        };
+      })
+    );
+  }, []);
+
+  const handleUpdateDrawnMeta = useCallback(
+    (id: string, patch: Partial<Pick<DrawnFeature, 'name' | 'layer' | 'color' | 'notes' | 'visible'>>) => {
+      const nowIso = new Date().toISOString();
+      setDrawnFeatures((prev) =>
+        prev.map((f) => (f.id === id ? { ...f, ...patch, updatedAt: nowIso } : f))
+      );
+    },
+    []
+  );
+
+  const handleDeleteDrawnFeature = useCallback((id: string) => {
+    setDrawnFeatures((prev) => prev.filter((f) => f.id !== id));
+    setSelectedDrawnId((prev) => (prev === id ? null : prev));
+    setSelectedVertexIndex(null);
+  }, []);
+
+  const handleFlyToDrawnFeature = useCallback((feat: DrawnFeature) => {
+    const viewer = viewerRef.current;
+    if (!viewer || feat.coords.length === 0) return;
+    if (feat.type === 'point' || feat.coords.length === 1) {
+      const c = feat.coords[0];
+      viewer.camera.flyTo({
+        destination: Cartesian3.fromDegrees(c.lon, c.lat, Math.max(900, (c.elev || 0) + 1200)),
+        orientation: { heading: 0, pitch: CesiumMath.toRadians(-45), roll: 0 },
+        duration: 1.0,
+      });
+      setCoordinatePoint({
+        lat: c.lat,
+        lon: c.lon,
+        elevation: c.elev,
+        label: feat.name,
+      });
+      return;
+    }
+    const lons = feat.coords.map((c) => c.lon);
+    const lats = feat.coords.map((c) => c.lat);
+    const pad = 0.002;
+    viewer.camera.flyTo({
+      destination: Rectangle.fromDegrees(
+        Math.min(...lons) - pad,
+        Math.min(...lats) - pad,
+        Math.max(...lons) + pad,
+        Math.max(...lats) + pad
+      ),
+      duration: 1.1,
+    });
+  }, []);
+
+  const handleAddPointByCoords = useCallback(
+    (lat: number, lon: number, elev: number, name?: string) => {
+      handleDrawnFeatureCreate('point', [{ lat, lon, elev }], name);
+      setCoordinatePoint({ lat, lon, elevation: elev, label: name });
+      const viewer = viewerRef.current;
+      if (viewer) {
+        viewer.camera.flyTo({
+          destination: Cartesian3.fromDegrees(lon, lat, Math.max(900, elev + 1200)),
+          orientation: { heading: 0, pitch: CesiumMath.toRadians(-45), roll: 0 },
+          duration: 1.1,
+        });
+      }
+    },
+    [handleDrawnFeatureCreate]
+  );
+
+  const handleExportDrawn = useCallback(
+    (format: 'geojson' | 'dxf' | 'csv') => {
+      if (drawnFeatures.length === 0) return;
+      const stamp = new Date().toISOString().slice(0, 10);
+      if (format === 'geojson') {
+        triggerTextDownload(
+          exportDrawnFeaturesToGeoJson(drawnFeatures),
+          `geosurvey-drawings-${stamp}.geojson`,
+          'application/geo+json'
+        );
+      } else if (format === 'dxf') {
+        triggerTextDownload(
+          exportDrawnFeaturesToDxf(drawnFeatures, regionalCrs),
+          `geosurvey-drawings-${stamp}.dxf`,
+          'application/dxf'
+        );
+      } else {
+        triggerTextDownload(
+          exportDrawnFeaturesToCsv(drawnFeatures, regionalCrs),
+          `geosurvey-drawings-${stamp}.csv`,
+          'text/csv;charset=utf-8'
+        );
+      }
+    },
+    [drawnFeatures, regionalCrs]
+  );
 
   // Load backend capabilities (when reachable) and merge with client-local IndexedDB & live session datasets
   const refreshServerDatasets = useCallback(async () => {
@@ -755,6 +957,9 @@ export default function App() {
             setProbeResult(null);
             setMeasurementResult(null);
             setProfileResult(null);
+            if (toolMode === 'coords' || toolMode === 'draw-point') {
+              setSelectedFeature(null);
+            }
             if (toolMode !== 'none') collapseIfMobile();
           }}
           onClearSurvey={() => {
@@ -763,6 +968,7 @@ export default function App() {
             setMeasurementResult(null);
             setProfileResult(null);
             setHoveredProfilePoint(null);
+            setCoordinatePoint(null);
           }}
           probeResult={probeResult}
           measurementResult={measurementResult}
@@ -772,6 +978,27 @@ export default function App() {
           onChangeSunHour={setSunHourUtc}
           terrainExaggeration={terrainExaggeration}
           onChangeExaggeration={setTerrainExaggeration}
+          drawnFeatures={drawnFeatures}
+          selectedDrawnId={selectedDrawnId}
+          selectedVertexIndex={selectedVertexIndex}
+          drawColor={drawColor}
+          onChangeDrawColor={setDrawColor}
+          onSelectDrawnFeature={(id, vIdx) => {
+            setSelectedDrawnId(id);
+            setSelectedVertexIndex(vIdx ?? null);
+          }}
+          onUpdateDrawnMeta={handleUpdateDrawnMeta}
+          onUpdateDrawnCoords={handleDrawnFeatureUpdate}
+          onDeleteDrawnFeature={handleDeleteDrawnFeature}
+          onFlyToDrawnFeature={(feat) => {
+            handleFlyToDrawnFeature(feat);
+            collapseIfMobile();
+          }}
+          onAddPointByCoords={(lat, lon, elev, name) => {
+            handleAddPointByCoords(lat, lon, elev, name);
+            collapseIfMobile();
+          }}
+          onExportDrawn={handleExportDrawn}
         />
       )}
 
@@ -924,12 +1151,39 @@ export default function App() {
             surveyTool={surveyTool}
             clearSurveySignal={clearSurveySignal}
             hoveredProfilePoint={hoveredProfilePoint}
+            drawnFeatures={drawnFeatures}
+            selectedDrawnId={selectedDrawnId}
+            selectedVertexIndex={selectedVertexIndex}
+            drawColor={drawColor}
+            coordinatePoint={coordinatePoint}
             onViewerReady={handleViewerReady}
             onTelemetryChange={setTelemetry}
             onProbeResult={setProbeResult}
             onMeasurementResult={setMeasurementResult}
             onProfileResult={setProfileResult}
-            onFeatureSelected={setSelectedFeature}
+            onFeatureSelected={(feat) => {
+              setSelectedFeature(feat);
+              if (feat && surveyTool === 'none') {
+                // Keep coordinate card visible when inspecting a drawn point
+              }
+            }}
+            onCoordinatePicked={(coord) => {
+              setCoordinatePoint(coord);
+              if (coord && (surveyTool === 'coords' || surveyTool === 'draw-point')) {
+                setSelectedFeature(null);
+              }
+            }}
+            onDrawnFeatureCreate={(type, coords) => handleDrawnFeatureCreate(type, coords)}
+            onDrawnFeatureUpdate={handleDrawnFeatureUpdate}
+            onDrawnFeatureSelect={(id, vIdx) => {
+              setSelectedDrawnId(id);
+              setSelectedVertexIndex(vIdx ?? null);
+            }}
+            onDrawnFeatureDelete={handleDeleteDrawnFeature}
+            onFinishEditMode={() => {
+              setSurveyTool('none');
+              setSelectedVertexIndex(null);
+            }}
             onError={showError}
           />
 
@@ -1029,8 +1283,25 @@ export default function App() {
                   ))}
                 </div>
 
-                {/* Compact Search & Collapsible Camera Actions */}
+                {/* Compact Coordinates, Search & Collapsible Camera Actions */}
                 <div className="pointer-events-auto flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = surveyTool === 'coords' ? 'none' : 'coords';
+                      setSurveyTool(next);
+                      if (next === 'coords') setSelectedFeature(null);
+                    }}
+                    className={`flex items-center justify-center w-9 h-9 rounded-lg border backdrop-blur-md shadow-lg transition-colors ${
+                      surveyTool === 'coords'
+                        ? 'border-cyan-500/80 bg-cyan-600 text-white'
+                        : 'border-slate-700/80 bg-[#0B0F15]/88 text-slate-200 active:bg-slate-800'
+                    }`}
+                    aria-label={t.toolCoords}
+                    title={t.toolCoords}
+                  >
+                    <MousePointerClick className="w-4 h-4" />
+                  </button>
                   <button
                     type="button"
                     onClick={() => setMobileSearchOpen(true)}
@@ -1202,6 +1473,25 @@ export default function App() {
               </button>
             </div>
 
+            {/* Quick Point Coordinates Inspector Toggle */}
+            <button
+              type="button"
+              onClick={() => {
+                const next = surveyTool === 'coords' ? 'none' : 'coords';
+                setSurveyTool(next);
+                if (next === 'coords') setSelectedFeature(null);
+              }}
+              className={`pointer-events-auto flex items-center gap-1.5 border backdrop-blur-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                surveyTool === 'coords'
+                  ? 'border-cyan-400 bg-cyan-600 text-white'
+                  : 'border-slate-700/80 bg-[#0B0F15]/90 text-slate-200 hover:text-white hover:border-cyan-500/60'
+              }`}
+              title={t.toolCoordsHint}
+            >
+              <MousePointerClick className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">{t.toolCoords}</span>
+            </button>
+
             {/* Language Switcher (AR / EN) */}
             <button
               type="button"
@@ -1214,8 +1504,33 @@ export default function App() {
             </button>
           </div>
 
+          {/* Multi-Format Point Coordinate Card */}
+          {coordinatePoint && (
+            <div className="absolute inset-x-2.5 bottom-10 md:inset-x-auto md:bottom-12 md:start-3 z-25 pointer-events-none">
+              <CoordinateCard
+                t={t}
+                locale={locale}
+                point={coordinatePoint}
+                regionalCrs={regionalCrs}
+                onChangeRegionalCrs={setRegionalCrs}
+                onSaveAsPoint={
+                  surveyTool !== 'draw-point'
+                    ? (pt) => {
+                        handleDrawnFeatureCreate(
+                          'point',
+                          [{ lat: pt.lat, lon: pt.lon, elev: pt.elevation }],
+                          pt.label
+                        );
+                      }
+                    : undefined
+                }
+                onClose={() => setCoordinatePoint(null)}
+              />
+            </div>
+          )}
+
           {/* Selected Feature Attribute Inspector */}
-          {selectedFeature && (
+          {selectedFeature && !coordinatePoint && (
             <div className="absolute inset-x-2.5 bottom-10 md:inset-x-auto md:bottom-14 md:end-3 z-20 md:w-80 rounded-lg md:rounded-none border border-slate-700/80 bg-[#0D1219]/95 backdrop-blur-md p-3 shadow-2xl">
               <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2 mb-2">
                 <span className="text-xs font-semibold text-white truncate">{selectedFeature.title}</span>

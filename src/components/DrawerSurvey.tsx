@@ -1,5 +1,38 @@
-import { Compass, Crosshair, Eraser, Maximize2, Ruler, Sun, TrendingUp } from 'lucide-react';
-import type { MeasurementResult, ProbeResult, SurveyToolMode } from '../engine/types.ts';
+import { useState } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Compass,
+  Crosshair,
+  Download,
+  Eraser,
+  Eye,
+  EyeOff,
+  LocateFixed,
+  MapPin,
+  Maximize2,
+  MousePointerClick,
+  Pencil,
+  Pentagon,
+  Plus,
+  Ruler,
+  Spline,
+  Sun,
+  Trash2,
+  TrendingUp,
+} from 'lucide-react';
+import {
+  computeDrawnFeatureMetrics,
+  formatArea,
+  formatLength,
+} from '../engine/coordinateFormats.ts';
+import type {
+  DrawnCoord,
+  DrawnFeature,
+  MeasurementResult,
+  ProbeResult,
+  SurveyToolMode,
+} from '../engine/types.ts';
 import type { Translations } from '../i18n/translations.ts';
 
 interface DrawerSurveyProps {
@@ -15,7 +48,31 @@ interface DrawerSurveyProps {
   onChangeSunHour: (hour: number) => void;
   terrainExaggeration: number;
   onChangeExaggeration: (val: number) => void;
+  drawnFeatures: DrawnFeature[];
+  selectedDrawnId: string | null;
+  selectedVertexIndex: number | null;
+  drawColor: string;
+  onChangeDrawColor: (color: string) => void;
+  onSelectDrawnFeature: (id: string | null, vertexIndex?: number | null) => void;
+  onUpdateDrawnMeta: (
+    id: string,
+    patch: Partial<Pick<DrawnFeature, 'name' | 'layer' | 'color' | 'notes' | 'visible'>>
+  ) => void;
+  onUpdateDrawnCoords: (id: string, coords: DrawnCoord[]) => void;
+  onDeleteDrawnFeature: (id: string) => void;
+  onFlyToDrawnFeature: (feature: DrawnFeature) => void;
+  onAddPointByCoords: (lat: number, lon: number, elev: number, name?: string) => void;
+  onExportDrawn: (format: 'geojson' | 'dxf' | 'csv') => void;
 }
+
+const DRAW_PALETTE = [
+  '#06B6D4',
+  '#F59E0B',
+  '#22C55E',
+  '#EF4444',
+  '#A855F7',
+  '#F8FAFC',
+];
 
 export function DrawerSurvey({
   t,
@@ -30,13 +87,52 @@ export function DrawerSurvey({
   onChangeSunHour,
   terrainExaggeration,
   onChangeExaggeration,
+  drawnFeatures,
+  selectedDrawnId,
+  selectedVertexIndex,
+  drawColor,
+  onChangeDrawColor,
+  onSelectDrawnFeature,
+  onUpdateDrawnMeta,
+  onUpdateDrawnCoords,
+  onDeleteDrawnFeature,
+  onFlyToDrawnFeature,
+  onAddPointByCoords,
+  onExportDrawn,
 }: DrawerSurveyProps) {
-  const tools: Array<{ id: SurveyToolMode; label: string; hint: string; icon: typeof Crosshair }> = [
+  const [drawSectionOpen, setDrawSectionOpen] = useState(true);
+  const [analysisSectionOpen, setAnalysisSectionOpen] = useState(true);
+  const [featuresSectionOpen, setFeaturesSectionOpen] = useState(true);
+  const [addByCoordOpen, setAddByCoordOpen] = useState(false);
+  const [inputLat, setInputLat] = useState('');
+  const [inputLon, setInputLon] = useState('');
+  const [inputElev, setInputElev] = useState('0');
+  const [inputName, setInputName] = useState('');
+
+  const analysisTools: Array<{
+    id: SurveyToolMode;
+    label: string;
+    hint: string;
+    icon: typeof Crosshair;
+  }> = [
     { id: 'none', label: t.toolInspect, hint: t.toolInspectHint, icon: Compass },
+    { id: 'coords', label: t.toolCoords, hint: t.toolCoordsHint, icon: MousePointerClick },
     { id: 'probe', label: t.toolProbe, hint: t.toolProbeHint, icon: Crosshair },
     { id: 'distance', label: t.toolDistance, hint: t.toolDistanceHint, icon: Ruler },
     { id: 'area', label: t.toolArea, hint: t.toolAreaHint, icon: Maximize2 },
     { id: 'profile', label: t.toolProfile, hint: t.toolProfileHint, icon: TrendingUp },
+  ];
+
+  const drawTools: Array<{
+    id: SurveyToolMode;
+    label: string;
+    hint: string;
+    icon: typeof MapPin;
+  }> = [
+    { id: 'draw-point', label: t.toolDrawPoint, hint: t.toolDrawPointHint, icon: MapPin },
+    { id: 'draw-line', label: t.toolDrawLine, hint: t.toolDrawLineHint, icon: Spline },
+    { id: 'draw-polygon', label: t.toolDrawPolygon, hint: t.toolDrawPolygonHint, icon: Pentagon },
+    { id: 'edit', label: t.toolEdit, hint: t.toolEditHint, icon: Pencil },
   ];
 
   const formatUtc = (h: number) => {
@@ -45,45 +141,447 @@ export function DrawerSurvey({
     return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')} UTC`;
   };
 
+  const handleManualPointSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const lat = Number(inputLat);
+    const lon = Number(inputLon);
+    const elev = Number(inputElev) || 0;
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+      return;
+    }
+    onAddPointByCoords(lat, lon, elev, inputName.trim() || undefined);
+    setInputLat('');
+    setInputLon('');
+    setInputElev('0');
+    setInputName('');
+    setAddByCoordOpen(false);
+  };
+
+  const selectedFeature = selectedDrawnId
+    ? drawnFeatures.find((f) => f.id === selectedDrawnId) || null
+    : null;
+
   return (
-    <div className="space-y-6">
-      <section>
-        <div className="flex items-center justify-between mb-2.5">
-          <span className="text-xs font-semibold text-slate-200">{t.measurementMode}</span>
+    <div className="space-y-4">
+      {/* 01. Drawing & Editing Tools (CAD / GIS) */}
+      <section className="border border-slate-800 bg-[#0D1219]">
+        <button
+          type="button"
+          onClick={() => setDrawSectionOpen((v) => !v)}
+          className="w-full flex items-center justify-between px-3 py-2.5 text-xs font-semibold text-slate-100 border-b border-slate-800/70"
+        >
+          <span className="flex items-center gap-2">
+            <Pencil className="w-3.5 h-3.5 text-amber-400" />
+            <span>{t.drawingToolsTitle}</span>
+          </span>
+          {drawSectionOpen ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
+        </button>
+
+        {drawSectionOpen && (
+          <div className="p-2.5 space-y-2.5">
+            <div className="grid grid-cols-2 gap-1.5">
+              {drawTools.map((tool) => {
+                const Icon = tool.icon;
+                const active = surveyTool === tool.id;
+                const isEdit = tool.id === 'edit';
+                return (
+                  <button
+                    key={tool.id}
+                    type="button"
+                    onClick={() => onSelectTool(tool.id)}
+                    className={`flex flex-col items-start gap-1 px-2.5 py-2 border text-start transition-colors ${
+                      active
+                        ? isEdit
+                          ? 'border-amber-500/80 bg-amber-500/15 text-amber-100'
+                          : 'border-cyan-500/80 bg-cyan-500/15 text-white'
+                        : 'border-slate-800 bg-[#090C10] text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <Icon
+                      className={`w-4 h-4 ${
+                        active ? (isEdit ? 'text-amber-400' : 'text-cyan-400') : 'text-slate-500'
+                      }`}
+                    />
+                    <div className="text-[11px] font-medium leading-tight">{tool.label}</div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Color Palette Swatches */}
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[11px] text-slate-400">{t.drawColorLabel}</span>
+              <div className="flex items-center gap-1.5">
+                {DRAW_PALETTE.map((hex) => (
+                  <button
+                    key={hex}
+                    type="button"
+                    aria-label={hex}
+                    onClick={() => {
+                      onChangeDrawColor(hex);
+                      if (selectedFeature) {
+                        onUpdateDrawnMeta(selectedFeature.id, { color: hex });
+                      }
+                    }}
+                    className={`w-5 h-5 rounded-full border-2 transition-transform ${
+                      drawColor === hex ? 'border-white scale-110' : 'border-slate-700'
+                    }`}
+                    style={{ backgroundColor: hex }}
+                  />
+                ))}
+              </div>
+            </div>
+
+            {/* Quick Add Point by Exact Coordinates */}
+            <div className="pt-1 border-t border-slate-800/80">
+              <button
+                type="button"
+                onClick={() => setAddByCoordOpen((v) => !v)}
+                className="w-full flex items-center justify-between text-[11px] text-cyan-300 hover:text-cyan-200 py-1"
+              >
+                <span className="flex items-center gap-1.5">
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{t.addPointByCoords}</span>
+                </span>
+                {addByCoordOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </button>
+
+              {addByCoordOpen && (
+                <form onSubmit={handleManualPointSubmit} className="mt-2 space-y-2">
+                  <input
+                    type="text"
+                    placeholder={t.renameFeaturePlaceholder}
+                    value={inputName}
+                    onChange={(e) => setInputName(e.target.value)}
+                    className="w-full border border-slate-700 bg-[#090C10] px-2 py-1 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+                  />
+                  <div className="grid grid-cols-3 gap-1.5 font-mono">
+                    <input
+                      type="number"
+                      step="any"
+                      required
+                      dir="ltr"
+                      placeholder="Lat °"
+                      value={inputLat}
+                      onChange={(e) => setInputLat(e.target.value)}
+                      className="w-full border border-slate-700 bg-[#090C10] px-1.5 py-1 text-[11px] text-slate-100 focus:border-cyan-500 focus:outline-none"
+                    />
+                    <input
+                      type="number"
+                      step="any"
+                      required
+                      dir="ltr"
+                      placeholder="Lon °"
+                      value={inputLon}
+                      onChange={(e) => setInputLon(e.target.value)}
+                      className="w-full border border-slate-700 bg-[#090C10] px-1.5 py-1 text-[11px] text-slate-100 focus:border-cyan-500 focus:outline-none"
+                    />
+                    <input
+                      type="number"
+                      step="any"
+                      dir="ltr"
+                      placeholder="Z (m)"
+                      value={inputElev}
+                      onChange={(e) => setInputElev(e.target.value)}
+                      className="w-full border border-slate-700 bg-[#090C10] px-1.5 py-1 text-[11px] text-slate-100 focus:border-cyan-500 focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="w-full bg-cyan-600 hover:bg-cyan-500 py-1.5 text-xs font-medium text-white"
+                  >
+                    {t.addVertexBtn}
+                  </button>
+                </form>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* 02. Drawn Features Manager & Export */}
+      <section className="border border-slate-800 bg-[#0D1219]">
+        <button
+          type="button"
+          onClick={() => setFeaturesSectionOpen((v) => !v)}
+          className="w-full flex items-center justify-between px-3 py-2.5 text-xs font-semibold text-slate-100 border-b border-slate-800/70"
+        >
+          <span>
+            {t.drawnFeaturesTitle}{' '}
+            <span className="font-mono text-cyan-400 ms-1 ltr-nums">({drawnFeatures.length})</span>
+          </span>
+          {featuresSectionOpen ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
+        </button>
+
+        {featuresSectionOpen && (
+          <div className="p-2.5 space-y-2.5">
+            {drawnFeatures.length > 0 && (
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onExportDrawn('geojson')}
+                  className="flex items-center justify-center gap-1 border border-slate-700 bg-[#090C10] hover:border-cyan-500/60 py-1.5 text-[11px] font-medium text-slate-200"
+                >
+                  <Download className="w-3 h-3 text-cyan-400" />
+                  <span>{t.exportGeoJson}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onExportDrawn('dxf')}
+                  className="flex items-center justify-center gap-1 border border-slate-700 bg-[#090C10] hover:border-cyan-500/60 py-1.5 text-[11px] font-medium text-slate-200"
+                >
+                  <Download className="w-3 h-3 text-amber-400" />
+                  <span>{t.exportDxf}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onExportDrawn('csv')}
+                  className="flex items-center justify-center gap-1 border border-slate-700 bg-[#090C10] hover:border-cyan-500/60 py-1.5 text-[11px] font-medium text-slate-200"
+                >
+                  <Download className="w-3 h-3 text-emerald-400" />
+                  <span>{t.exportCsv}</span>
+                </button>
+              </div>
+            )}
+
+            {drawnFeatures.length === 0 ? (
+              <div className="border border-dashed border-slate-800 px-3 py-4 text-center text-[11px] text-slate-500">
+                {t.noDrawnFeatures}
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-800/80 border border-slate-800 bg-[#090C10] max-h-60 overflow-y-auto geosurvey-scroll">
+                {drawnFeatures.map((feat) => {
+                  const selected = selectedDrawnId === feat.id;
+                  const metrics = computeDrawnFeatureMetrics(feat.type, feat.coords);
+                  const subtitle =
+                    feat.type === 'polygon' && metrics.areaSqMeters !== undefined
+                      ? formatArea(metrics.areaSqMeters)
+                      : feat.type === 'line' && metrics.lengthMeters !== undefined
+                        ? formatLength(metrics.lengthMeters)
+                        : feat.coords[0]
+                          ? `${feat.coords[0].lat.toFixed(5)}°, ${feat.coords[0].lon.toFixed(5)}°`
+                          : '';
+
+                  return (
+                    <div
+                      key={feat.id}
+                      className={`p-2 space-y-1.5 ${selected ? 'bg-amber-500/10' : ''}`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectDrawnFeature(feat.id, feat.type === 'point' ? 0 : null);
+                            onFlyToDrawnFeature(feat);
+                          }}
+                          className="flex items-center gap-2 min-w-0 flex-1 text-start"
+                        >
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: feat.color }}
+                          />
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-slate-100 truncate">{feat.name}</div>
+                            <div className="text-[10px] font-mono text-slate-400 truncate ltr-nums">
+                              {feat.type.toUpperCase()} · {feat.coords.length} {t.verticesCount} · {subtitle}
+                            </div>
+                          </div>
+                        </button>
+
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onUpdateDrawnMeta(feat.id, { visible: !feat.visible })}
+                            className="p-1 text-slate-400 hover:text-white"
+                          >
+                            {feat.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectDrawnFeature(feat.id, feat.type === 'point' ? 0 : null);
+                              onSelectTool('edit');
+                            }}
+                            className="p-1 text-slate-400 hover:text-amber-300"
+                            title={t.toolEdit}
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onFlyToDrawnFeature(feat)}
+                            className="p-1 text-slate-400 hover:text-cyan-300"
+                            title={t.zoomToFeature}
+                          >
+                            <LocateFixed className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteDrawnFeature(feat.id)}
+                            className="p-1 text-slate-400 hover:text-rose-400"
+                            title={t.deleteFeature}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Inline editor when selected */}
+                      {selected && (
+                        <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <div>
+                              <label className="block text-[10px] text-slate-500 mb-0.5">{t.featureNameLabel}</label>
+                              <input
+                                type="text"
+                                value={feat.name}
+                                onChange={(e) => onUpdateDrawnMeta(feat.id, { name: e.target.value })}
+                                className="w-full border border-slate-700 bg-[#0D1219] px-1.5 py-1 text-[11px] text-slate-100 focus:border-amber-500 focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] text-slate-500 mb-0.5">{t.featureLayerLabel}</label>
+                              <input
+                                type="text"
+                                value={feat.layer}
+                                onChange={(e) => onUpdateDrawnMeta(feat.id, { layer: e.target.value })}
+                                className="w-full border border-slate-700 bg-[#0D1219] px-1.5 py-1 text-[11px] text-slate-100 focus:border-amber-500 focus:outline-none"
+                              />
+                            </div>
+                          </div>
+
+                          {/* Exact vertex coordinate editing */}
+                          {selectedVertexIndex !== null && feat.coords[selectedVertexIndex] && (
+                            <div className="space-y-1">
+                              <div className="text-[10px] text-amber-300 font-medium">
+                                {t.editVertexCoords} (V{selectedVertexIndex + 1})
+                              </div>
+                              <div className="grid grid-cols-3 gap-1 font-mono">
+                                <input
+                                  type="number"
+                                  step="0.00001"
+                                  dir="ltr"
+                                  value={feat.coords[selectedVertexIndex].lat}
+                                  onChange={(e) => {
+                                    const val = Number(e.target.value);
+                                    if (!Number.isFinite(val)) return;
+                                    const next = feat.coords.map((c, idx) =>
+                                      idx === selectedVertexIndex ? { ...c, lat: val } : c
+                                    );
+                                    onUpdateDrawnCoords(feat.id, next);
+                                  }}
+                                  className="w-full border border-slate-700 bg-[#0D1219] px-1 py-0.5 text-[10px] text-slate-100 focus:border-amber-500 focus:outline-none"
+                                />
+                                <input
+                                  type="number"
+                                  step="0.00001"
+                                  dir="ltr"
+                                  value={feat.coords[selectedVertexIndex].lon}
+                                  onChange={(e) => {
+                                    const val = Number(e.target.value);
+                                    if (!Number.isFinite(val)) return;
+                                    const next = feat.coords.map((c, idx) =>
+                                      idx === selectedVertexIndex ? { ...c, lon: val } : c
+                                    );
+                                    onUpdateDrawnCoords(feat.id, next);
+                                  }}
+                                  className="w-full border border-slate-700 bg-[#0D1219] px-1 py-0.5 text-[10px] text-slate-100 focus:border-amber-500 focus:outline-none"
+                                />
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  dir="ltr"
+                                  value={feat.coords[selectedVertexIndex].elev}
+                                  onChange={(e) => {
+                                    const val = Number(e.target.value);
+                                    if (!Number.isFinite(val)) return;
+                                    const next = feat.coords.map((c, idx) =>
+                                      idx === selectedVertexIndex ? { ...c, elev: val } : c
+                                    );
+                                    onUpdateDrawnCoords(feat.id, next);
+                                  }}
+                                  className="w-full border border-slate-700 bg-[#0D1219] px-1 py-0.5 text-[10px] text-slate-100 focus:border-amber-500 focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          <div>
+                            <label className="block text-[10px] text-slate-500 mb-0.5">{t.featureNotesLabel}</label>
+                            <input
+                              type="text"
+                              value={feat.notes || ''}
+                              onChange={(e) => onUpdateDrawnMeta(feat.id, { notes: e.target.value })}
+                              className="w-full border border-slate-700 bg-[#0D1219] px-1.5 py-1 text-[11px] text-slate-100 focus:border-amber-500 focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* 03. Measurement & Coordinate Analysis */}
+      <section className="border border-slate-800 bg-[#0D1219]">
+        <div className="flex items-center justify-between px-3 py-2.5 border-b border-slate-800/70">
           <button
             type="button"
-            onClick={onClearSurvey}
-            className="flex items-center gap-1 text-xs text-slate-400 hover:text-white transition-colors"
+            onClick={() => setAnalysisSectionOpen((v) => !v)}
+            className="flex items-center gap-2 text-xs font-semibold text-slate-200 flex-1 text-start"
           >
-            <Eraser className="w-3.5 h-3.5" />
-            <span>{t.clear}</span>
+            <Ruler className="w-3.5 h-3.5 text-cyan-400" />
+            <span>{t.measurementMode}</span>
           </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClearSurvey}
+              className="flex items-center gap-1 text-[11px] text-slate-400 hover:text-white transition-colors"
+            >
+              <Eraser className="w-3.5 h-3.5" />
+              <span>{t.clear}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setAnalysisSectionOpen((v) => !v)}
+              className="text-slate-400"
+            >
+              {analysisSectionOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            </button>
+          </div>
         </div>
 
-        <div className="space-y-1.5">
-          {tools.map((tool) => {
-            const Icon = tool.icon;
-            const active = surveyTool === tool.id;
-            return (
-              <button
-                key={tool.id}
-                type="button"
-                onClick={() => onSelectTool(tool.id)}
-                className={`w-full flex items-start gap-2.5 px-3 py-2.5 border text-start transition-colors ${
-                  active
-                    ? 'border-cyan-500/70 bg-cyan-500/10 text-white'
-                    : 'border-slate-800 bg-[#0D1219] text-slate-300 hover:border-slate-700'
-                }`}
-              >
-                <Icon className={`w-4 h-4 mt-0.5 shrink-0 ${active ? 'text-cyan-400' : 'text-slate-500'}`} />
-                <div className="min-w-0">
-                  <div className="text-xs font-medium">{tool.label}</div>
-                  <div className="text-[11px] text-slate-500">{tool.hint}</div>
-                </div>
-              </button>
-            );
-          })}
-        </div>
+        {analysisSectionOpen && (
+          <div className="p-2.5 space-y-1.5">
+            {analysisTools.map((tool) => {
+              const Icon = tool.icon;
+              const active = surveyTool === tool.id;
+              return (
+                <button
+                  key={tool.id}
+                  type="button"
+                  onClick={() => onSelectTool(tool.id)}
+                  className={`w-full flex items-start gap-2.5 px-3 py-2 border text-start transition-colors ${
+                    active
+                      ? 'border-cyan-500/70 bg-cyan-500/10 text-white'
+                      : 'border-slate-800 bg-[#090C10] text-slate-300 hover:border-slate-700'
+                  }`}
+                >
+                  <Icon className={`w-4 h-4 mt-0.5 shrink-0 ${active ? 'text-cyan-400' : 'text-slate-500'}`} />
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium">{tool.label}</div>
+                    <div className="text-[11px] text-slate-500 leading-snug">{tool.hint}</div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {probeResult && (
@@ -123,17 +621,13 @@ export function DrawerSurvey({
                 <div>
                   <div className="text-[11px] font-sans text-slate-500">{t.surfaceArea}</div>
                   <div className="text-sm font-semibold text-cyan-400 ltr-nums">
-                    {measurementResult.areaSqMeters >= 10000
-                      ? `${(measurementResult.areaSqMeters / 10000).toFixed(2)} ha`
-                      : `${measurementResult.areaSqMeters.toFixed(1)} m²`}
+                    {formatArea(measurementResult.areaSqMeters)}
                   </div>
                 </div>
                 <div>
                   <div className="text-[11px] font-sans text-slate-500">{t.perimeter}</div>
                   <div className="text-xs text-slate-100 ltr-nums">
-                    {measurementResult.distanceMeters >= 1000
-                      ? `${(measurementResult.distanceMeters / 1000).toFixed(3)} km`
-                      : `${measurementResult.distanceMeters.toFixed(1)} m`}
+                    {formatLength(measurementResult.distanceMeters)}
                   </div>
                 </div>
               </>
@@ -142,17 +636,13 @@ export function DrawerSurvey({
                 <div>
                   <div className="text-[11px] font-sans text-slate-500">{t.surfaceDist3D}</div>
                   <div className="text-sm font-semibold text-cyan-400 ltr-nums">
-                    {measurementResult.surfaceDistanceMeters >= 1000
-                      ? `${(measurementResult.surfaceDistanceMeters / 1000).toFixed(3)} km`
-                      : `${measurementResult.surfaceDistanceMeters.toFixed(1)} m`}
+                    {formatLength(measurementResult.surfaceDistanceMeters)}
                   </div>
                 </div>
                 <div>
                   <div className="text-[11px] font-sans text-slate-500">{t.geodesicDist}</div>
                   <div className="text-xs text-slate-100 ltr-nums">
-                    {measurementResult.distanceMeters >= 1000
-                      ? `${(measurementResult.distanceMeters / 1000).toFixed(3)} km`
-                      : `${measurementResult.distanceMeters.toFixed(1)} m`}
+                    {formatLength(measurementResult.distanceMeters)}
                   </div>
                 </div>
                 <div>

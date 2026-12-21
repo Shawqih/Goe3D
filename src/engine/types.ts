@@ -4,7 +4,17 @@ export type ProjectionMode = '3D' | '2D' | 'COLUMBUS';
 
 export type WorkspaceTab = 'layers' | 'survey' | 'pipeline' | 'local';
 
-export type SurveyToolMode = 'none' | 'probe' | 'distance' | 'area' | 'profile';
+export type SurveyToolMode =
+  | 'none'
+  | 'coords'
+  | 'probe'
+  | 'distance'
+  | 'area'
+  | 'profile'
+  | 'draw-point'
+  | 'draw-line'
+  | 'draw-polygon'
+  | 'edit';
 
 export interface ImageryProviderConfig {
   id: string;
@@ -152,3 +162,37 @@ export interface SelectedFeatureInfo {
   title: string;
   properties: Record<string, string | number | boolean | null>;
 }
+
+export interface DrawnCoord {
+  lon: number;
+  lat: number;
+  elev: number;
+}
+
+export type DrawnFeatureType = 'point' | 'line' | 'polygon';
+
+export interface DrawnFeature {
+  id: string;
+  name: string;
+  type: DrawnFeatureType;
+  color: string;
+  layer: string;
+  coords: DrawnCoord[];
+  visible: boolean;
+  notes?: string;
+  lengthMeters?: number;
+  areaSqMeters?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CoordinatePointInfo {
+  lat: number;
+  lon: number;
+  elevation: number;
+  slopeDeg?: number;
+  aspectDeg?: number;
+  label?: string;
+  source?: string;
+}
+

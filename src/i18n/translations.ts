@@ -138,6 +138,56 @@ export interface Translations {
   sessionOnlyBadge: string;
   localProcessingStage: string;
   terrainCompileServerOnly: string;
+  // Multi-format coordinates & drawing/editing
+  toolCoords: string;
+  toolCoordsHint: string;
+  drawingToolsTitle: string;
+  toolDrawPoint: string;
+  toolDrawPointHint: string;
+  toolDrawLine: string;
+  toolDrawLineHint: string;
+  toolDrawPolygon: string;
+  toolDrawPolygonHint: string;
+  toolEdit: string;
+  toolEditHint: string;
+  drawColorLabel: string;
+  drawnFeaturesTitle: string;
+  noDrawnFeatures: string;
+  finishDrawing: string;
+  undoVertex: string;
+  cancelDrawing: string;
+  deleteVertex: string;
+  deleteFeature: string;
+  doneEditing: string;
+  verticesCount: string;
+  editVertexCoords: string;
+  featureNameLabel: string;
+  featureLayerLabel: string;
+  featureNotesLabel: string;
+  saveAsDrawnPoint: string;
+  exportGeoJson: string;
+  exportDxf: string;
+  exportCsv: string;
+  coordCardTitle: string;
+  regionalCrsLabel: string;
+  copyLabel: string;
+  copiedLabel: string;
+  copyAllLabel: string;
+  ddLabel: string;
+  dmsLabel: string;
+  ddmLabel: string;
+  utmLabel: string;
+  mgrsLabel: string;
+  mercatorLabel: string;
+  ecefLabel: string;
+  addPointByCoords: string;
+  addVertexBtn: string;
+  zoomToFeature: string;
+  renameFeaturePlaceholder: string;
+  tapMapToGetCoords: string;
+  editHintBar: string;
+  tapMapHintLine: string;
+  tapMapHintPoly: string;
 }
 
 const EN: Translations = {
@@ -272,6 +322,55 @@ const EN: Translations = {
   sessionOnlyBadge: 'Live session (>40 MB)',
   localProcessingStage: 'Processing directly on device',
   terrainCompileServerOnly: 'Compiling multi-level Quantized-Mesh .terrain pyramids requires the GeoSurvey server. You can inspect GeoTIFF DEM headers offline here, or open GeoTIFF files as map overlays in Local Store.',
+  toolCoords: 'Point Coordinates',
+  toolCoordsHint: 'Click any spot to show DD, DMS, DDM, UTM, MGRS & ECEF',
+  drawingToolsTitle: 'Drawing & Editing (CAD / GIS)',
+  toolDrawPoint: 'Draw Point',
+  toolDrawPointHint: 'Click map to place a surveying benchmark point',
+  toolDrawLine: 'Draw Polyline',
+  toolDrawLineHint: 'Click vertices for road/parcel lines; finish when done',
+  toolDrawPolygon: 'Draw Polygon',
+  toolDrawPolygonHint: 'Click 3+ vertices for area boundary; finish when done',
+  toolEdit: 'Edit & Move Vertices',
+  toolEditHint: 'Tap feature, drag vertices, or tap + midpoint to refine',
+  drawColorLabel: 'Drawing Color',
+  drawnFeaturesTitle: 'Drawn Features',
+  noDrawnFeatures: 'No drawn features yet. Pick Point, Polyline, or Polygon above to start drafting.',
+  finishDrawing: 'Finish',
+  undoVertex: 'Undo',
+  cancelDrawing: 'Cancel',
+  deleteVertex: 'Del Vertex',
+  deleteFeature: 'Delete',
+  doneEditing: 'Done',
+  verticesCount: 'pts',
+  editVertexCoords: 'Selected Vertex Coordinates',
+  featureNameLabel: 'Name',
+  featureLayerLabel: 'Layer',
+  featureNotesLabel: 'Notes',
+  saveAsDrawnPoint: 'Save as Point',
+  exportGeoJson: 'GeoJSON',
+  exportDxf: 'DXF',
+  exportCsv: 'CSV',
+  coordCardTitle: 'Point Coordinates',
+  regionalCrsLabel: 'Regional Surveying CRS',
+  copyLabel: 'Copy',
+  copiedLabel: 'Copied',
+  copyAllLabel: 'Copy All',
+  ddLabel: 'Decimal Degrees (DD)',
+  dmsLabel: 'DMS (° ′ ″)',
+  ddmLabel: 'DDM (° ′)',
+  utmLabel: 'UTM (WGS84)',
+  mgrsLabel: 'MGRS Military Grid',
+  mercatorLabel: 'Web Mercator (EPSG:3857)',
+  ecefLabel: 'ECEF Geocentric (EPSG:4978)',
+  addPointByCoords: 'Add Point by Coordinates',
+  addVertexBtn: 'Add',
+  zoomToFeature: 'Zoom to feature',
+  renameFeaturePlaceholder: 'Feature name',
+  tapMapToGetCoords: 'Tap any point on the map to read coordinates',
+  editHintBar: 'Drag vertex to move · Tap + to insert',
+  tapMapHintLine: 'Tap points to draw line',
+  tapMapHintPoly: 'Tap 3+ points for polygon',
 };
 
 const AR: Translations = {
@@ -406,6 +505,55 @@ const AR: Translations = {
   sessionOnlyBadge: 'جلسة حالية (>40 ميجابايت)',
   localProcessingStage: 'معالجة مباشرة على الجهاز',
   terrainCompileServerOnly: 'بناء هرم بلاطات التضاريس Quantized-Mesh يتطلب خادم GeoSurvey. يمكنك فحص ملفات GeoTIFF محلياً هنا بدون إنترنت، أو استيرادها كخرائط وطبقة صور من المستودع المحلي.',
+  toolCoords: 'إحداثيات النقطة',
+  toolCoordsHint: 'اضغط أي موقع لعرض الإحداثيات (DD, DMS, DDM, UTM, MGRS, ECEF)',
+  drawingToolsTitle: 'أدوات الرسم والتعديل المساحية',
+  toolDrawPoint: 'رسم نقطة مساحية',
+  toolDrawPointHint: 'انقر على الخريطة لإضافة نقطة أو علامة مرجعية',
+  toolDrawLine: 'رسم خط / مسار',
+  toolDrawLineHint: 'حدد الرؤوس لرسم خط أو طريق ثم اضغط إنهاء',
+  toolDrawPolygon: 'رسم مضلع / قطعة أرض',
+  toolDrawPolygonHint: 'حدد 3 نقاط أو أكثر لرسم مساحة ثم اضغط إنهاء',
+  toolEdit: 'تعديل وتحريك الرؤوس',
+  toolEditHint: 'اختر شكلاً واسحب النقاط أو اضغط + لإضافة رأس جديد',
+  drawColorLabel: 'لون الرسم',
+  drawnFeaturesTitle: 'الأشكال المرسومة',
+  noDrawnFeatures: 'لا توجد رسومات بعد. اختر نقطة أو خطاً أو مضلعاً للبدء بالرسم المساحي.',
+  finishDrawing: 'إنهاء',
+  undoVertex: 'تراجع',
+  cancelDrawing: 'إلغاء',
+  deleteVertex: 'حذف رأس',
+  deleteFeature: 'حذف',
+  doneEditing: 'تم',
+  verticesCount: 'نقطة',
+  editVertexCoords: 'تعديل إحداثيات الرأس المحدد',
+  featureNameLabel: 'الاسم',
+  featureLayerLabel: 'الطبقة',
+  featureNotesLabel: 'ملاحظات',
+  saveAsDrawnPoint: 'حفظ كنقطة مرسومة',
+  exportGeoJson: 'GeoJSON',
+  exportDxf: 'DXF',
+  exportCsv: 'CSV',
+  coordCardTitle: 'إحداثيات النقطة',
+  regionalCrsLabel: 'النظام الإقليمي / المحلي',
+  copyLabel: 'نسخ',
+  copiedLabel: 'تم النسخ',
+  copyAllLabel: 'نسخ الكل',
+  ddLabel: 'درجات عشرية (DD)',
+  dmsLabel: 'درجات ودقائق وثوانٍ (DMS)',
+  ddmLabel: 'درجات ودقائق عشرية (DDM)',
+  utmLabel: 'إحداثيات UTM (WGS84)',
+  mgrsLabel: 'الشبكة العسكرية MGRS',
+  mercatorLabel: 'ميركاتور (EPSG:3857)',
+  ecefLabel: 'مركزي ثلاثي الأبعاد ECEF',
+  addPointByCoords: 'إضافة نقطة بالإحداثيات',
+  addVertexBtn: 'إضافة',
+  zoomToFeature: 'الانتقال للشكل',
+  renameFeaturePlaceholder: 'اسم العنصر',
+  tapMapToGetCoords: 'اضغط على أي نقطة في الخريطة لعرض إحداثياتها',
+  editHintBar: 'اسحب الرأس للتحريك · اضغط + لإضافة نقطة وسطية',
+  tapMapHintLine: 'اضغط لإضافة نقاط الخط',
+  tapMapHintPoly: 'اضغط 3 نقاط أو أكثر للمضلع',
 };
 
 export const TRANSLATIONS: Record<Locale, Translations> = {
