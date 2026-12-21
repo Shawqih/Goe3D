@@ -63,6 +63,22 @@ if (fs.existsSync(cesiumBuildPath)) {
   app.use('/cesium', express.static(cesiumBuildPath, { maxAge: '1d' }));
 }
 
+// Serve LibreDWG WebAssembly binary locally for offline/client-side AutoCAD DWG parsing
+const libredwgWasmPath = path.resolve(process.cwd(), 'node_modules/@mlightcad/libredwg-web/wasm');
+if (fs.existsSync(libredwgWasmPath)) {
+  app.use(
+    '/libredwg',
+    express.static(libredwgWasmPath, {
+      maxAge: '7d',
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('.wasm')) {
+          res.setHeader('Content-Type', 'application/wasm');
+        }
+      },
+    })
+  );
+}
+
 app.get('/api/health', async (_req, res) => {
   const gdalAvailable = await isGdalAvailable();
   res.json({

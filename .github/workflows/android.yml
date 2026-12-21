@@ -115,13 +115,14 @@ jobs:
       - name: Build GeoSurvey web bundle (Vite + CesiumJS assets)
         run: npm run build
 
-      - name: Verify CesiumJS static assets in dist/
+      - name: Verify CesiumJS & LibreDWG WASM static assets in dist/
         run: |
           test -f dist/index.html
           test -d dist/cesium/Workers
           test -d dist/cesium/Assets
           test -d dist/cesium/Widgets
-          echo "CesiumJS static bundle verified."
+          test -f dist/libredwg/libredwg-web.wasm
+          echo "CesiumJS and LibreDWG WASM static bundles verified."
 
       - name: Ensure Capacitor CLI & Android platform
         run: |

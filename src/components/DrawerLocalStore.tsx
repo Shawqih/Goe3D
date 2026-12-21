@@ -95,12 +95,14 @@ export function DrawerLocalStore({
     };
 
     try {
-      const hasBackend = await checkBackendAvailable();
+      const lowerName = file.name.toLowerCase();
+      const isDwg = lowerName.endsWith('.dwg');
+      const hasBackend = isDwg ? false : await checkBackendAvailable();
       let record: LocalDatasetRecord;
 
-      // In standalone Android APK (no backend) OR for huge files (>45 MB), process directly on-device
-      // with streaming parsers & Blob range reads to prevent HTML fallback errors and HTTP memory bloat.
-      if (!hasBackend || file.size > DIRECT_LOCAL_THRESHOLD_BYTES) {
+      // In standalone Android APK (no backend), for real DWG binary CAD files (LibreDWG WASM),
+      // OR for huge files (>45 MB), process directly on-device with streaming/WASM parsers.
+      if (isDwg || !hasBackend || file.size > DIRECT_LOCAL_THRESHOLD_BYTES) {
         try {
           record = await runLocalImport();
         } catch (localErr) {
@@ -208,7 +210,7 @@ export function DrawerLocalStore({
           <input
             ref={inputRef}
             type="file"
-            accept=".dxf,.geojson,.json,.kml,.kmz,.zip,.gpx,.csv,.txt,.xyz,.wkt,.tif,.tiff,.geotiff,.glb,.gltf,*/*"
+            accept=".dwg,.dxf,.geojson,.json,.kml,.kmz,.zip,.gpx,.csv,.txt,.xyz,.wkt,.tif,.tiff,.geotiff,.glb,.gltf,*/*"
             className="hidden"
             onChange={(e) => handleUpload(e.target.files?.[0] || null)}
           />
@@ -239,7 +241,7 @@ export function DrawerLocalStore({
           )}
 
           <div className="text-[10px] font-mono text-slate-500 text-center ltr-nums">
-            .DXF · .SHP(.ZIP) · .GEOJSON · .KML/.KMZ · .GPX · .CSV/.WKT · .TIF · .GLB · 3DTILES
+            .DWG · .DXF · .SHP(.ZIP) · .GEOJSON · .KML/.KMZ · .GPX · .CSV/.WKT · .TIF · .GLB · 3DTILES
           </div>
 
           {errorMsg && (

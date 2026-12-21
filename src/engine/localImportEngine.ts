@@ -11,6 +11,7 @@ import {
   registerSessionTileMap,
   saveClientDataset,
 } from './indexedDbStore.ts';
+import { parseDwgFile } from './dwgImportEngine.ts';
 import type { DemInspectionResult, LocalDatasetRecord } from './types.ts';
 
 export type ImportProgressCallback = (pct: number, stage: string) => void;
@@ -1059,6 +1060,39 @@ export async function importDatasetLocally(
   const sourceCrs = (options.sourceCrs || 'auto').trim();
   const datasetId = `${sanitizeLocalId(baseName)}-${Date.now().toString(36)}`;
   const onProgress = options.onProgress;
+
+  if (ext === '.dwg') {
+    const { geojson, usedCrs, featureCount, dwgVersion } = await parseDwgFile(
+      file,
+      sourceCrs,
+      onProgress
+    );
+    const serializedBlob =
+      file.size <= 35 * 1024 * 1024 && featureCount <= 120000
+        ? new Blob([JSON.stringify(geojson)], { type: 'application/geo+json' })
+        : null;
+    const url = serializedBlob ? URL.createObjectURL(serializedBlob) : `session://${datasetId}`;
+    if (serializedBlob) registerSessionObjectUrl(datasetId, url);
+    registerSessionParsedData(datasetId, geojson);
+
+    const record: LocalDatasetRecord = {
+      id: datasetId,
+      category: 'vectors',
+      name: baseName,
+      format: `AutoCAD DWG (${dwgVersion})`,
+      fileSizeBytes: file.size,
+      attribution,
+      license,
+      url,
+      sourceCrs: usedCrs,
+      createdAt: new Date().toISOString(),
+      isClientLocal: true,
+      featureCount,
+    };
+    const saved = await saveClientDataset(record, serializedBlob);
+    record.sessionOnly = !saved;
+    return record;
+  }
 
   if (ext === '.dxf') {
     const { geojson, usedCrs, featureCount } = await parseDxfFileStreaming(
