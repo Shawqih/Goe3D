@@ -20,7 +20,7 @@ import {
   type Entity,
   type ImageryLayer,
 } from 'cesium';
-import { Check, Trash2, Undo2, X } from 'lucide-react';
+import { Check, Pencil, Trash2, Undo2, X } from 'lucide-react';
 import {
   cartesianToDrawnCoord,
   computeDrawnFeatureMetrics,
@@ -86,6 +86,7 @@ interface CesiumViewportProps {
   onDrawnFeatureUpdate: (id: string, coords: DrawnCoord[]) => void;
   onDrawnFeatureSelect: (id: string | null, vertexIndex?: number | null) => void;
   onDrawnFeatureDelete: (id: string) => void;
+  onStartEditMode?: (id: string) => void;
   onFinishEditMode: () => void;
   onCutFillResult?: (result: CutFillResult | null, polygonCoords: DrawnCoord[]) => void;
   onError: (message: string) => void;
@@ -174,6 +175,7 @@ export function CesiumViewport({
   onDrawnFeatureUpdate,
   onDrawnFeatureSelect,
   onDrawnFeatureDelete,
+  onStartEditMode,
   onFinishEditMode,
   onCutFillResult,
   onError,
@@ -212,6 +214,7 @@ export function CesiumViewport({
     onDrawnFeatureCreate,
     onDrawnFeatureUpdate,
     onDrawnFeatureSelect,
+    onDrawnFeatureDelete,
     onCutFillResult,
   });
   callbacksRef.current = {
@@ -224,6 +227,7 @@ export function CesiumViewport({
     onDrawnFeatureCreate,
     onDrawnFeatureUpdate,
     onDrawnFeatureSelect,
+    onDrawnFeatureDelete,
     onCutFillResult,
   };
 
@@ -649,8 +653,11 @@ export function CesiumViewport({
     setInitError(null);
     viewer.scene.globe.depthTestAgainstTerrain = true;
     viewer.scene.globe.enableLighting = false;
+    viewer.scene.globe.maximumScreenSpaceError = 1.5;
     viewer.scene.globe.baseColor = Color.fromCssColorString('#0B111A');
     viewer.scene.backgroundColor = Color.fromCssColorString('#06080C');
+    // Allow deep close-up inspection down to Z20–Z22 (~1.5m above terrain)
+    viewer.scene.screenSpaceCameraController.minimumZoomDistance = 1.5;
 
     // Initial view: Swiss Alps (Matterhorn / Zermatt corridor)
     viewer.camera.setView({
@@ -715,6 +722,16 @@ export function CesiumViewport({
     const emitTelemetry = (cursorLat: number | null, cursorLon: number | null, cursorElev: number | null) => {
       if (viewer.isDestroyed()) return;
       const camPos = viewer.camera.positionCartographic;
+      const camAlt = camPos?.height || 1;
+      const latRad = camPos?.latitude || 0;
+      const frustum = viewer.camera.frustum as { fovy?: number };
+      const fovy = frustum?.fovy ?? CesiumMath.toRadians(60);
+      const canvasH = Math.max(1, viewer.scene.canvas.clientHeight || viewer.scene.canvas.height || 720);
+      const groundMetersPerPx = (2 * Math.max(1, camAlt) * Math.tan(fovy * 0.5)) / canvasH;
+      const mercatorScale = Math.max(1, 156543.03392 * Math.max(0.08, Math.cos(latRad)));
+      const rawZoom = Math.log2(mercatorScale / Math.max(0.005, groundMetersPerPx));
+      const zoomLevel = Number(Math.max(0, Math.min(22.5, Number.isFinite(rawZoom) ? rawZoom : 0)).toFixed(1));
+
       const modeName =
         viewer.scene.mode === 2
           ? 'EPSG:4326 (2D)'
@@ -730,6 +747,7 @@ export function CesiumViewport({
         camHeadingDeg: Number(((CesiumMath.toDegrees(viewer.camera.heading) + 360) % 360).toFixed(1)),
         camPitchDeg: Number(CesiumMath.toDegrees(viewer.camera.pitch).toFixed(1)),
         projectionLabel: modeName,
+        zoomLevel,
       });
     };
 
@@ -921,6 +939,19 @@ export function CesiumViewport({
     handler.setInputAction(async (click: { position: Cartesian2 }) => {
       const tool = surveyToolRef.current;
 
+      // DELETE MODE: tap any drawn point, line, polygon, border, or label to delete immediately
+      if (tool === 'delete') {
+        const picked = viewer.scene.pick(click.position);
+        if (defined(picked) && picked.id) {
+          const ent = picked.id as Entity & { drawnFeatureId?: string };
+          if (ent.drawnFeatureId) {
+            callbacksRef.current.onDrawnFeatureDelete(ent.drawnFeatureId);
+            return;
+          }
+        }
+        return;
+      }
+
       // EDIT MODE: select vertex, insert midpoint, or select drawn feature
       if (tool === 'edit') {
         const picked = viewer.scene.pick(click.position);
@@ -983,6 +1014,8 @@ export function CesiumViewport({
                 label: feat.name,
               });
             }
+          } else {
+            callbacksRef.current.onDrawnFeatureSelect(null, null);
           }
           if (ent.customProperties) {
             callbacksRef.current.onFeatureSelected({
@@ -992,6 +1025,7 @@ export function CesiumViewport({
             return;
           }
         }
+        callbacksRef.current.onDrawnFeatureSelect(null, null);
         callbacksRef.current.onFeatureSelected(null);
         return;
       }
@@ -1302,11 +1336,75 @@ export function CesiumViewport({
         className={`w-full h-full ${surveyTool !== 'none' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'}`}
       />
 
-      {/* Mobile & Desktop Floating Action Bar for Active Drawing / Editing / Coords Mode */}
-      {(isDraftTool || isTwoTapTool || surveyTool === 'edit' || surveyTool === 'coords') && (
-        <div className="absolute top-14 md:top-3 left-1/2 -translate-x-1/2 z-20 max-w-[94%] flex flex-wrap items-center justify-center gap-1.5 rounded-lg md:rounded-none border border-cyan-500/50 bg-[#0B0F15]/92 backdrop-blur-md px-2.5 py-1.5 text-[11px] text-slate-100 shadow-xl">
+      {/* Mobile & Desktop Floating Action Bar for Active Drawing / Editing / Deleting / Quick Selection */}
+      {(isDraftTool ||
+        isTwoTapTool ||
+        surveyTool === 'edit' ||
+        surveyTool === 'delete' ||
+        surveyTool === 'coords' ||
+        (surveyTool === 'none' && Boolean(selectedFeatureObj))) && (
+        <div
+          className={`absolute top-14 md:top-3 left-1/2 -translate-x-1/2 z-20 max-w-[94%] flex flex-wrap items-center justify-center gap-1.5 rounded-lg md:rounded-none border bg-[#0B0F15]/92 backdrop-blur-md px-2.5 py-1.5 text-[11px] text-slate-100 shadow-xl ${
+            surveyTool === 'delete' ? 'border-rose-500/70' : 'border-cyan-500/50'
+          }`}
+        >
           {surveyTool === 'coords' && (
             <span className="text-cyan-300 font-medium whitespace-nowrap">{t.tapMapToGetCoords}</span>
+          )}
+
+          {surveyTool === 'delete' && (
+            <>
+              <span className="flex items-center gap-1.5 text-rose-300 font-medium whitespace-nowrap">
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{t.deleteHintBar}</span>
+              </span>
+              <button
+                type="button"
+                onClick={onFinishEditMode}
+                className="flex items-center gap-1 px-2.5 py-1 bg-rose-600 hover:bg-rose-500 text-white font-medium"
+              >
+                <Check className="w-3 h-3" />
+                <span>{t.doneEditing}</span>
+              </button>
+            </>
+          )}
+
+          {surveyTool === 'none' && selectedFeatureObj && (
+            <>
+              <span
+                className="w-2.5 h-2.5 rounded-full shrink-0"
+                style={{ backgroundColor: selectedFeatureObj.color }}
+              />
+              <span className="text-amber-200 font-medium truncate max-w-[140px]">
+                {selectedFeatureObj.name}
+              </span>
+              {onStartEditMode && (
+                <button
+                  type="button"
+                  onClick={() => onStartEditMode(selectedFeatureObj.id)}
+                  className="flex items-center gap-1 px-2 py-1 border border-amber-500/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                >
+                  <Pencil className="w-3 h-3" />
+                  <span>{t.doneEditing === 'Done' ? 'Edit' : 'تعديل'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onDrawnFeatureDelete(selectedFeatureObj.id)}
+                className="flex items-center gap-1 px-2 py-1 border border-rose-500/50 bg-rose-500/20 text-rose-200 hover:bg-rose-500/35"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>{t.deleteFeature}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onDrawnFeatureSelect(null, null)}
+                className="p-1 text-slate-400 hover:text-white"
+                aria-label="Close"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </>
           )}
 
           {isTwoTapTool && (

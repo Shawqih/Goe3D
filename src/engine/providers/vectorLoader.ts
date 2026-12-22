@@ -224,22 +224,37 @@ function extractColorFromMaterial(mat: unknown, now: unknown): Color | undefined
   return undefined;
 }
 
-function resolveGroundElev(viewer: Viewer, lon: number, lat: number, rawZ: number): number {
+function yieldToUiFast(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function resolveGroundElevCached(
+  viewer: Viewer,
+  cache: Map<string, number>,
+  lon: number,
+  lat: number,
+  rawZ: number
+): number {
   const localHit = sampleRegisteredDemElevation(lon, lat);
   if (localHit) return localHit.elevation;
+  const key = `${Math.round(lon * 10000)}:${Math.round(lat * 10000)}`;
+  const hit = cache.get(key);
+  if (hit !== undefined) return hit;
   const h = viewer.scene.globe.getHeight(Cartographic.fromDegrees(lon, lat));
-  if (Number.isFinite(h)) return h!;
-  return Number.isFinite(rawZ) ? rawZ : 0;
+  const resolved = Number.isFinite(h) ? (h as number) : Number.isFinite(rawZ) ? rawZ : 0;
+  if (cache.size < 25000) cache.set(key, resolved);
+  return resolved;
 }
 
 /**
- * High-performance WebGL primitive renderer for huge GeoJSON / DXF / CSV datasets (>12,000 features).
- * Supports per-layer show/hide, opacity slider, ground-clamping onto active DEM, and filtered export!
+ * High-performance WebGL primitive renderer for huge GeoJSON / DXF / DWG / CSV datasets.
+ * Uses quantized elevation caching, shared per-(subLayer, color) Materials, and chunked UI yields
+ * so 50MB–300MB+ files mount swiftly without freezing Android devices.
  */
-function mountHugeGeoJsonAsPrimitives(
+async function mountHugeGeoJsonAsPrimitives(
   viewer: Viewer,
   geojson: RawGeoJsonCollection
-): LoadedVectorHandle {
+): Promise<LoadedVectorHandle> {
   const features = Array.isArray(geojson.features) ? geojson.features : [];
   const points = new PointPrimitiveCollection();
   const polylines = new PolylineCollection();
@@ -269,6 +284,10 @@ function mountHugeGeoJsonAsPrimitives(
     origColor: Color;
   }> = [];
 
+  const elevCache = new Map<string, number>();
+  // Share one WebGL Material per (subLayer | colorHex) to cut GPU allocations by ~100x
+  const materialCache = new Map<string, { mat: Material; subLayer: string; baseColor: Color; origColor: Color }>();
+
   const parseStrokeHex = (props: Record<string, unknown> | null | undefined, fallback: string): string => {
     return extractFeatureColorHex(props) || fallback;
   };
@@ -281,13 +300,32 @@ function mountHugeGeoJsonAsPrimitives(
     }
   };
 
+  const getSharedMaterial = (subLayer: string, hex: string, col: Color) => {
+    const key = `${subLayer}\u0000${hex}`;
+    let entry = materialCache.get(key);
+    if (!entry) {
+      entry = {
+        mat: Material.fromType('Color', { color: col.clone() }),
+        subLayer,
+        baseColor: col.clone(),
+        origColor: col.clone(),
+      };
+      materialCache.set(key, entry);
+    }
+    return entry;
+  };
+
   const trackSub = (name: string, hex: string) => {
     const cur = subLayerMeta.get(name);
     if (cur) cur.count++;
     else subLayerMeta.set(name, { count: 1, color: hex, originalColor: hex });
   };
 
+  const CHUNK_SIZE = 5000;
   for (let i = 0; i < features.length; i++) {
+    if (i > 0 && i % CHUNK_SIZE === 0) {
+      await yieldToUiFast();
+    }
     const f = features[i];
     const geom = f?.geometry;
     if (!geom) continue;
@@ -301,7 +339,7 @@ function mountHugeGeoJsonAsPrimitives(
       updateSubBounds(subLayerBounds, subLayer, c[0], c[1]);
       const hex = parseStrokeHex(f.properties, '#F59E0B');
       const col = toColor(hex, defaultPointColor);
-      const elev = resolveGroundElev(viewer, c[0], c[1], Number(c[2]) || 0);
+      const elev = resolveGroundElevCached(viewer, elevCache, c[0], c[1], Number(c[2]) || 0);
       const prim = points.add({
         position: Cartesian3.fromDegrees(c[0], c[1], elev + 0.5),
         pixelSize: 5,
@@ -321,16 +359,17 @@ function mountHugeGeoJsonAsPrimitives(
         if (!Array.isArray(pt) || pt.length < 2) continue;
         updateBounds(bounds, pt[0], pt[1]);
         updateSubBounds(subLayerBounds, subLayer, pt[0], pt[1]);
-        const elev = resolveGroundElev(viewer, pt[0], pt[1], Number(pt[2]) || 0);
+        const elev = resolveGroundElevCached(viewer, elevCache, pt[0], pt[1], Number(pt[2]) || 0);
         flat.push(pt[0], pt[1], elev + 0.8);
       }
       if (flat.length >= 6) {
         const hex = parseStrokeHex(f.properties, '#06B6D4');
         const col = toColor(hex, defaultLineColor);
+        const shared = getSharedMaterial(subLayer, hex, col);
         const prim = polylines.add({
           positions: Cartesian3.fromDegreesArrayHeights(flat),
           width: 1.5,
-          material: Material.fromType('Color', { color: col.clone() }),
+          material: shared.mat,
         });
         lineRecords.push({ prim, subLayer, baseColor: col, origColor: col.clone() });
         trackSub(subLayer, hex);
@@ -347,16 +386,17 @@ function mountHugeGeoJsonAsPrimitives(
         if (!Array.isArray(pt) || pt.length < 2) continue;
         updateBounds(bounds, pt[0], pt[1]);
         updateSubBounds(subLayerBounds, subLayer, pt[0], pt[1]);
-        const elev = resolveGroundElev(viewer, pt[0], pt[1], Number(pt[2]) || 0);
+        const elev = resolveGroundElevCached(viewer, elevCache, pt[0], pt[1], Number(pt[2]) || 0);
         flat.push(pt[0], pt[1], elev + 0.8);
       }
       if (flat.length >= 9) {
         const hex = parseStrokeHex(f.properties, '#06B6D4');
         const col = toColor(hex, defaultLineColor);
+        const shared = getSharedMaterial(subLayer, hex, col);
         const prim = polylines.add({
           positions: Cartesian3.fromDegreesArrayHeights(flat),
           width: 1.5,
-          material: Material.fromType('Color', { color: col.clone() }),
+          material: shared.mat,
         });
         lineRecords.push({ prim, subLayer, baseColor: col, origColor: col.clone() });
         trackSub(subLayer, hex);
@@ -391,9 +431,9 @@ function mountHugeGeoJsonAsPrimitives(
     for (const r of pointRecords) {
       r.prim.color = r.baseColor.withAlpha(r.baseColor.alpha * currentOpacity);
     }
-    for (const r of lineRecords) {
-      if (r.prim.material?.uniforms) {
-        r.prim.material.uniforms.color = r.baseColor.withAlpha(r.baseColor.alpha * currentOpacity);
+    for (const entry of materialCache.values()) {
+      if (entry.mat.uniforms) {
+        entry.mat.uniforms.color = entry.baseColor.withAlpha(entry.baseColor.alpha * currentOpacity);
       }
     }
   };
@@ -447,8 +487,8 @@ function mountHugeGeoJsonAsPrimitives(
       for (const r of pointRecords) {
         if (r.subLayer === subLayerName) r.baseColor = col.clone();
       }
-      for (const r of lineRecords) {
-        if (r.subLayer === subLayerName) r.baseColor = col.clone();
+      for (const entry of materialCache.values()) {
+        if (entry.subLayer === subLayerName) entry.baseColor = col.clone();
       }
       applyOpacity(currentOpacity);
     },
@@ -459,14 +499,14 @@ function mountHugeGeoJsonAsPrimitives(
       layerColorOverride = norm;
       subLayerColorOverrides.clear();
       for (const r of pointRecords) r.baseColor = col.clone();
-      for (const r of lineRecords) r.baseColor = col.clone();
+      for (const entry of materialCache.values()) entry.baseColor = col.clone();
       applyOpacity(currentOpacity);
     },
     resetColors() {
       layerColorOverride = null;
       subLayerColorOverrides.clear();
       for (const r of pointRecords) r.baseColor = r.origColor.clone();
-      for (const r of lineRecords) r.baseColor = r.origColor.clone();
+      for (const entry of materialCache.values()) entry.baseColor = entry.origColor.clone();
       applyOpacity(currentOpacity);
     },
     setLineWidth(width: number) {
@@ -487,6 +527,13 @@ function mountHugeGeoJsonAsPrimitives(
       // Massive primitive clouds are pre-clamped onto active DEM elevation on mount
     },
     extractExportGeoJson(): RawExportGeoJson {
+      if (
+        hiddenSubLayers.size === 0 &&
+        !layerColorOverride &&
+        subLayerColorOverrides.size === 0
+      ) {
+        return { type: 'FeatureCollection', features };
+      }
       return {
         type: 'FeatureCollection',
         features: features
@@ -599,18 +646,23 @@ function buildDataSourceHandle(
     }
     if (entity.polyline?.positions) {
       const pts = entity.polyline.positions.getValue(now) as Cartesian3[] | undefined;
-      if (pts) {
-        for (const p of pts) {
-          const c = Cartographic.fromCartesian(p, Ellipsoid.WGS84);
+      if (pts && pts.length > 0) {
+        const step = pts.length > 40 ? Math.max(1, Math.floor(pts.length / 32)) : 1;
+        for (let idx = 0; idx < pts.length; idx += step) {
+          const c = Cartographic.fromCartesian(pts[idx], Ellipsoid.WGS84);
           updateSubBounds(subLayerBounds, subLayer, CesiumMath.toDegrees(c.longitude), CesiumMath.toDegrees(c.latitude));
         }
+        const lastC = Cartographic.fromCartesian(pts[pts.length - 1], Ellipsoid.WGS84);
+        updateSubBounds(subLayerBounds, subLayer, CesiumMath.toDegrees(lastC.longitude), CesiumMath.toDegrees(lastC.latitude));
       }
     }
     if (entity.polygon?.hierarchy) {
       const hier = entity.polygon.hierarchy.getValue(now) as { positions?: Cartesian3[] } | undefined;
-      if (hier?.positions) {
-        for (const p of hier.positions) {
-          const c = Cartographic.fromCartesian(p, Ellipsoid.WGS84);
+      if (hier?.positions && hier.positions.length > 0) {
+        const pts = hier.positions;
+        const step = pts.length > 40 ? Math.max(1, Math.floor(pts.length / 32)) : 1;
+        for (let idx = 0; idx < pts.length; idx += step) {
+          const c = Cartographic.fromCartesian(pts[idx], Ellipsoid.WGS84);
           updateSubBounds(subLayerBounds, subLayer, CesiumMath.toDegrees(c.longitude), CesiumMath.toDegrees(c.latitude));
         }
       }
@@ -1095,7 +1147,9 @@ export async function loadVectorDataset(
   const rawCount = Array.isArray(fc?.features) ? fc.features.length : 0;
 
   // Automatically switch to ultra-fast WebGL PointPrimitiveCollection / PolylineCollection for massive datasets
-  if (rawCount > 12000) {
+  const isCompactDevice = typeof window !== 'undefined' && window.innerWidth < 768;
+  const primitiveThreshold = isCompactDevice ? 8000 : 12000;
+  if (rawCount > primitiveThreshold) {
     return mountHugeGeoJsonAsPrimitives(viewer, fc);
   }
 

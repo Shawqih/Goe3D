@@ -1,11 +1,24 @@
 import JSZip from 'jszip';
+import { hexToRgbInt, nearestAciFromHex, normalizeCssColorHex } from './cadColors.ts';
 import { createProjector, ensureClientEpsg } from './clientProjRegistry.ts';
 import {
   computeDrawnFeatureMetrics,
   convertToMultiFormatCoords,
-  triggerTextDownload,
 } from './coordinateFormats.ts';
 import type { DrawnFeature, ExportFormatId } from './types.ts';
+
+export interface ExportDeliveryResult {
+  filename: string;
+  mimeType: string;
+  format: ExportFormatId;
+  featureCount: number;
+  sizeBytes: number;
+  url: string;
+  blob: Blob;
+  textContent?: string;
+  isNativeShareSupported: boolean;
+  triggeredAutoDownload: boolean;
+}
 
 export interface ExportFeature {
   name: string;
@@ -68,18 +81,7 @@ function hexToKmlColor(hex = '#06B6D4', alphaHex = 'ff'): string {
 }
 
 function hexToAciColor(hex = '#06B6D4'): number {
-  const map: Record<string, number> = {
-    '#EF4444': 1,
-    '#FACC15': 2,
-    '#F59E0B': 30,
-    '#22C55E': 3,
-    '#06B6D4': 4,
-    '#3B82F6': 5,
-    '#A855F7': 6,
-    '#D946EF': 6,
-    '#F8FAFC': 7,
-  };
-  return map[hex.toUpperCase()] ?? 4;
+  return nearestAciFromHex(hex, 4);
 }
 
 function safeLayerName(name: string): string {
@@ -235,10 +237,15 @@ export function exportFeaturesToDxf(features: ExportFeature[], targetCrs = 'auto
   const project = createProjector('EPSG:4326', projEpsg);
   const isDeg = projEpsg === 'EPSG:4326';
 
-  const layerColorMap = new Map<string, number>();
+  const layerStyleMap = new Map<string, { aci: number; rgb: number | null }>();
   for (const f of features) {
     const lyr = safeDxfLayerName(f.layer);
-    if (!layerColorMap.has(lyr)) layerColorMap.set(lyr, hexToAciColor(f.color));
+    if (!layerStyleMap.has(lyr)) {
+      layerStyleMap.set(lyr, {
+        aci: hexToAciColor(f.color),
+        rgb: hexToRgbInt(f.color),
+      });
+    }
   }
 
   const lines: string[] = [
@@ -247,14 +254,16 @@ export function exportFeaturesToDxf(features: ExportFeature[], targetCrs = 'auto
     '9', '$INSUNITS', '70', isDeg ? '0' : '6',
     '0', 'ENDSEC',
     '0', 'SECTION', '2', 'TABLES',
-    '0', 'TABLE', '2', 'LAYER', '70', String(Math.max(1, layerColorMap.size)),
+    '0', 'TABLE', '2', 'LAYER', '70', String(Math.max(1, layerStyleMap.size)),
   ];
 
-  if (layerColorMap.size === 0) {
+  if (layerStyleMap.size === 0) {
     lines.push('0', 'LAYER', '2', '0', '70', '0', '62', '7', '6', 'CONTINUOUS');
   } else {
-    for (const [lyr, col] of layerColorMap.entries()) {
-      lines.push('0', 'LAYER', '2', lyr, '70', '0', '62', String(col), '6', 'CONTINUOUS');
+    for (const [lyr, st] of layerStyleMap.entries()) {
+      lines.push('0', 'LAYER', '2', lyr, '70', '0', '62', String(st.aci));
+      if (st.rgb !== null) lines.push('420', String(st.rgb));
+      lines.push('6', 'CONTINUOUS');
     }
   }
 
@@ -262,22 +271,29 @@ export function exportFeaturesToDxf(features: ExportFeature[], targetCrs = 'auto
 
   for (const f of features) {
     const layer = safeDxfLayerName(f.layer);
-    const color = hexToAciColor(f.color);
+    const normHex = normalizeCssColorHex(f.color) || '#06B6D4';
+    const color = hexToAciColor(normHex);
+    const trueColor = hexToRgbInt(normHex);
     if (f.type === 'point' && f.coords.length >= 1) {
       const [lon, lat, z] = f.coords[0];
       const [x, y] = project([lon, lat]);
+      lines.push('0', 'POINT', '8', layer, '62', String(color));
+      if (trueColor !== null) lines.push('420', String(trueColor));
       lines.push(
-        '0', 'POINT', '8', layer, '62', String(color),
         '10', x.toFixed(4), '20', y.toFixed(4), '30', (z || 0).toFixed(3),
-        '0', 'TEXT', '8', layer, '62', String(color),
+        '0', 'TEXT', '8', layer, '62', String(color)
+      );
+      if (trueColor !== null) lines.push('420', String(trueColor));
+      lines.push(
         '10', x.toFixed(4), '20', y.toFixed(4), '30', (z || 0).toFixed(3),
         '40', isDeg ? '0.0001' : '2.0',
         '1', f.name.replace(/[\r\n]/g, ' ')
       );
     } else if (f.coords.length >= 2) {
       const isPoly = f.type === 'polygon' && f.coords.length >= 3;
+      lines.push('0', 'POLYLINE', '8', layer, '62', String(color));
+      if (trueColor !== null) lines.push('420', String(trueColor));
       lines.push(
-        '0', 'POLYLINE', '8', layer, '62', String(color),
         '66', '1',
         '70', isPoly ? '9' : '8',
         '10', '0', '20', '0', '30', '0'
@@ -568,9 +584,17 @@ function buildDbfBuffer(items: ExportFeature[]): Uint8Array {
   off++;
 
   const writeStr = (str: string, maxLen: number) => {
-    const encoded = enc.encode(str);
-    buf.set(encoded.slice(0, maxLen), off);
-    for (let p = Math.min(encoded.length, maxLen); p < maxLen; p++) buf[off + p] = 0x20;
+    // Truncate strictly on Unicode codepoint boundaries so multi-byte Arabic UTF-8 names never corrupt
+    let used = 0;
+    const parts: number[] = [];
+    for (const ch of str || '') {
+      const chBytes = enc.encode(ch);
+      if (used + chBytes.length > maxLen) break;
+      for (let i = 0; i < chBytes.length; i++) parts.push(chBytes[i]);
+      used += chBytes.length;
+    }
+    for (let i = 0; i < parts.length; i++) buf[off + i] = parts[i];
+    for (let p = parts.length; p < maxLen; p++) buf[off + p] = 0x20;
     off += maxLen;
   };
 
@@ -694,6 +718,7 @@ export async function exportFeaturesToShapefileZip(
     zip.file(`${stem}.shx`, shx);
     zip.file(`${stem}.dbf`, dbf);
     zip.file(`${stem}.prj`, WGS84_PRJ);
+    zip.file(`${stem}.cpg`, 'UTF-8');
   };
 
   addGroup('points', points, 1);
@@ -703,40 +728,136 @@ export async function exportFeaturesToShapefileZip(
   return zip.generateAsync({ type: 'blob' });
 }
 
+export async function shareExportedFile(result: ExportDeliveryResult): Promise<'shared' | 'unsupported' | 'cancelled'> {
+  if (typeof navigator === 'undefined' || typeof navigator.share !== 'function' || typeof File !== 'function') {
+    return 'unsupported';
+  }
+  try {
+    const file = new File([result.blob], result.filename, { type: result.mimeType });
+    if (typeof navigator.canShare === 'function' && !navigator.canShare({ files: [file] })) {
+      return 'unsupported';
+    }
+    await navigator.share({
+      title: result.filename,
+      files: [file],
+    });
+    return 'shared';
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') return 'cancelled';
+    return 'unsupported';
+  }
+}
+
+export function triggerBlobDownloadSafe(blob: Blob, filename: string): { url: string; triggered: boolean } {
+  const url = URL.createObjectURL(blob);
+  let triggered = false;
+  if (typeof document !== 'undefined') {
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      triggered = true;
+      setTimeout(() => {
+        try {
+          if (a.parentNode) a.parentNode.removeChild(a);
+        } catch {
+          // ignore
+        }
+      }, 2500);
+    } catch {
+      triggered = false;
+    }
+  }
+  // Keep Blob URL alive long enough for Android/mobile Chrome download managers & manual retry button
+  setTimeout(() => URL.revokeObjectURL(url), 180000);
+  return { url, triggered };
+}
+
 export async function downloadExportedFeatures(
   features: ExportFeature[],
   format: ExportFormatId,
   baseName: string,
   regionalCrs = 'auto-utm'
-): Promise<void> {
-  if (features.length === 0) return;
+): Promise<ExportDeliveryResult | null> {
+  if (features.length === 0) return null;
   const stem = safeLayerName(baseName);
   const stamp = new Date().toISOString().slice(0, 10);
   const prefix = `${stem}-${stamp}`;
 
+  let filename = `${prefix}.geojson`;
+  let mimeType = 'application/geo+json;charset=utf-8';
+  let textContent: string | undefined;
+  let blob: Blob;
+
   if (format === 'geojson') {
-    triggerTextDownload(exportFeaturesToGeoJson(features, baseName), `${prefix}.geojson`, 'application/geo+json');
+    filename = `${prefix}.geojson`;
+    mimeType = 'application/geo+json;charset=utf-8';
+    textContent = exportFeaturesToGeoJson(features, baseName);
+    blob = new Blob([textContent], { type: mimeType });
   } else if (format === 'dxf') {
-    triggerTextDownload(exportFeaturesToDxf(features, regionalCrs), `${prefix}.dxf`, 'application/dxf');
+    filename = `${prefix}.dxf`;
+    mimeType = 'application/dxf';
+    textContent = exportFeaturesToDxf(features, regionalCrs);
+    blob = new Blob([textContent], { type: mimeType });
   } else if (format === 'kml') {
-    triggerTextDownload(exportFeaturesToKml(features, baseName), `${prefix}.kml`, 'application/vnd.google-earth.kml+xml');
+    filename = `${prefix}.kml`;
+    mimeType = 'application/vnd.google-earth.kml+xml;charset=utf-8';
+    textContent = exportFeaturesToKml(features, baseName);
+    blob = new Blob([textContent], { type: mimeType });
   } else if (format === 'gpx') {
-    triggerTextDownload(exportFeaturesToGpx(features, baseName), `${prefix}.gpx`, 'application/gpx+xml');
+    filename = `${prefix}.gpx`;
+    mimeType = 'application/gpx+xml;charset=utf-8';
+    textContent = exportFeaturesToGpx(features, baseName);
+    blob = new Blob([textContent], { type: mimeType });
   } else if (format === 'wkt') {
-    triggerTextDownload(exportFeaturesToWktCsv(features, regionalCrs), `${prefix}.wkt.csv`, 'text/csv;charset=utf-8');
+    filename = `${prefix}.wkt.csv`;
+    mimeType = 'text/csv;charset=utf-8';
+    textContent = exportFeaturesToWktCsv(features, regionalCrs);
+    blob = new Blob([textContent], { type: mimeType });
   } else if (format === 'csv') {
-    triggerTextDownload(exportFeaturesToSurveyCsv(features, regionalCrs), `${prefix}.csv`, 'text/csv;charset=utf-8');
+    filename = `${prefix}.csv`;
+    mimeType = 'text/csv;charset=utf-8';
+    textContent = exportFeaturesToSurveyCsv(features, regionalCrs);
+    blob = new Blob([textContent], { type: mimeType });
   } else if (format === 'pnezd') {
-    triggerTextDownload(exportFeaturesToPnezd(features, regionalCrs), `${prefix}.pnezd.txt`, 'text/plain;charset=utf-8');
-  } else if (format === 'shapefile') {
-    const zipBlob = await exportFeaturesToShapefileZip(features, baseName);
-    const url = URL.createObjectURL(zipBlob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${prefix}-shp.zip`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    filename = `${prefix}.pnezd.txt`;
+    mimeType = 'text/plain;charset=utf-8';
+    textContent = exportFeaturesToPnezd(features, regionalCrs);
+    blob = new Blob([textContent], { type: mimeType });
+  } else {
+    filename = `${prefix}-shp.zip`;
+    mimeType = 'application/zip';
+    blob = await exportFeaturesToShapefileZip(features, baseName);
   }
+
+  const { url, triggered } = triggerBlobDownloadSafe(blob, filename);
+  const canFileShare =
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function' &&
+    typeof File === 'function' &&
+    (typeof navigator.canShare !== 'function' ||
+      (() => {
+        try {
+          return navigator.canShare({ files: [new File([blob], filename, { type: mimeType })] });
+        } catch {
+          return false;
+        }
+      })());
+
+  return {
+    filename,
+    mimeType,
+    format,
+    featureCount: features.length,
+    sizeBytes: blob.size,
+    url,
+    blob,
+    textContent: textContent && textContent.length <= 250000 ? textContent : undefined,
+    isNativeShareSupported: Boolean(canFileShare),
+    triggeredAutoDownload: triggered,
+  };
 }

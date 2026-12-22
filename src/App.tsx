@@ -9,11 +9,14 @@ import {
   type Viewer,
 } from 'cesium';
 import {
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
   Compass,
+  Copy,
+  Download,
   HardDrive,
   Home,
   Languages,
@@ -24,7 +27,9 @@ import {
   Plus,
   Ruler,
   Search,
+  Share2,
   SlidersHorizontal,
+  Undo2,
   X,
 } from 'lucide-react';
 import { CesiumViewport } from './components/CesiumViewport.tsx';
@@ -40,6 +45,8 @@ import {
   downloadExportedFeatures,
   drawnFeaturesToExportFeatures,
   geoJsonToExportFeatures,
+  shareExportedFile,
+  type ExportDeliveryResult,
 } from './engine/geoExportEngine.ts';
 import {
   deleteClientDataset,
@@ -239,16 +246,36 @@ export default function App() {
     camHeadingDeg: 205,
     camPitchDeg: -32,
     projectionLabel: 'WGS84 / EPSG:4978',
+    zoomLevel: 12.6,
   });
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<GeocodeItem[]>([]);
   const [searching, setSearching] = useState(false);
   const [toastError, setToastError] = useState<string | null>(null);
+  const [exportToast, setExportToast] = useState<ExportDeliveryResult | null>(null);
+  const [exportToastCopied, setExportToastCopied] = useState(false);
+  const [undoDeleteState, setUndoDeleteState] = useState<{
+    items: Array<{ feature: DrawnFeature; index: number }>;
+    label: string;
+  } | null>(null);
+  const undoTimerRef = useRef<number | null>(null);
 
   const showError = useCallback((msg: string) => {
     setToastError(msg);
   }, []);
+
+  const pushUndoDelete = useCallback(
+    (items: Array<{ feature: DrawnFeature; index: number }>, label: string) => {
+      if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+      setUndoDeleteState({ items, label });
+      undoTimerRef.current = window.setTimeout(() => {
+        setUndoDeleteState(null);
+        undoTimerRef.current = null;
+      }, 9000);
+    },
+    []
+  );
 
   const handleDrawnFeatureCreate = useCallback(
     (type: DrawnFeature['type'], coords: DrawnCoord[], customName?: string) => {
@@ -318,10 +345,76 @@ export default function App() {
     []
   );
 
-  const handleDeleteDrawnFeature = useCallback((id: string) => {
-    setDrawnFeatures((prev) => prev.filter((f) => f.id !== id));
-    setSelectedDrawnId((prev) => (prev === id ? null : prev));
+  const handleDeleteDrawnFeature = useCallback(
+    (id: string) => {
+      setDrawnFeatures((prev) => {
+        const idx = prev.findIndex((f) => f.id === id);
+        if (idx === -1) return prev;
+        const removed = prev[idx];
+        pushUndoDelete([{ feature: removed, index: idx }], `${t.deletedToast}: ${removed.name}`);
+        return prev.filter((f) => f.id !== id);
+      });
+      setSelectedDrawnId((prev) => (prev === id ? null : prev));
+      setSelectedVertexIndex(null);
+    },
+    [pushUndoDelete, t.deletedToast]
+  );
+
+  const handleUndoDelete = useCallback(() => {
+    if (!undoDeleteState) return;
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    const itemsToRestore = [...undoDeleteState.items].sort((a, b) => a.index - b.index);
+    setDrawnFeatures((prev) => {
+      const next = [...prev];
+      for (const entry of itemsToRestore) {
+        if (!next.some((f) => f.id === entry.feature.id)) {
+          const insertAt = Math.max(0, Math.min(next.length, entry.index));
+          next.splice(insertAt, 0, entry.feature);
+        }
+      }
+      return next;
+    });
+    setUndoDeleteState(null);
+  }, [undoDeleteState]);
+
+  const handleClearAllDrawn = useCallback(() => {
+    setDrawnFeatures((prev) => {
+      if (prev.length === 0) return prev;
+      pushUndoDelete(
+        prev.map((feature, index) => ({ feature, index })),
+        `${t.clearedAllToast} (${prev.length})`
+      );
+      return [];
+    });
+    setSelectedDrawnId(null);
     setSelectedVertexIndex(null);
+  }, [pushUndoDelete, t.clearedAllToast]);
+
+  const handleDuplicateDrawnFeature = useCallback((id: string) => {
+    const nowIso = new Date().toISOString();
+    setDrawnFeatures((prev) => {
+      const target = prev.find((f) => f.id === id);
+      if (!target) return prev;
+      const newId = `feat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const copy: DrawnFeature = {
+        ...target,
+        id: newId,
+        name: `${target.name} (2)`,
+        coords: target.coords.map((c) => ({
+          lat: Number((c.lat + 0.0001).toFixed(7)),
+          lon: Number((c.lon + 0.0001).toFixed(7)),
+          elev: c.elev,
+        })),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      setSelectedDrawnId(newId);
+      setSelectedVertexIndex(null);
+      return [copy, ...prev];
+    });
   }, []);
 
   const handleFlyToDrawnFeature = useCallback((feat: DrawnFeature) => {
@@ -376,12 +469,14 @@ export default function App() {
     async (format: ExportFormatId) => {
       if (drawnFeatures.length === 0) return;
       try {
-        await downloadExportedFeatures(
+        setExportToastCopied(false);
+        const result = await downloadExportedFeatures(
           drawnFeaturesToExportFeatures(drawnFeatures),
           format,
           'geosurvey-drawings',
           regionalCrs
         );
+        if (result) setExportToast(result);
       } catch (err) {
         showError(err instanceof Error ? err.message : 'Export failed.');
       }
@@ -627,9 +722,9 @@ export default function App() {
     const viewer = viewerRef.current;
     if (!viewer) return;
     const alt = viewer.camera.positionCartographic?.height || 10000;
-    const step = Math.max(50, alt * factor);
+    const step = Math.max(1.5, Math.abs(alt * factor));
     if (factor > 0) viewer.camera.zoomIn(step);
-    else viewer.camera.zoomOut(Math.abs(step));
+    else viewer.camera.zoomOut(step);
   };
 
   const handleHome = () => {
@@ -962,6 +1057,11 @@ export default function App() {
             setImageryList((prev) => [...prev, cfg]);
             setActiveImageryId(cfg.id);
           }}
+          onChangeImageryMaxZoom={(id, maxZoom) => {
+            setImageryList((prev) =>
+              prev.map((item) => (item.id === id ? { ...item, maximumLevel: maxZoom } : item))
+            );
+          }}
           terrainList={terrainList}
           activeTerrainId={activeTerrainId}
           onSelectTerrain={(id) => {
@@ -1152,7 +1252,9 @@ export default function App() {
                 showError(t.exportEmptySubLayers);
                 return;
               }
-              await downloadExportedFeatures(exportFeatures, format, meta.name, regionalCrs);
+              setExportToastCopied(false);
+              const result = await downloadExportedFeatures(exportFeatures, format, meta.name, regionalCrs);
+              if (result) setExportToast(result);
             } catch (err) {
               showError(err instanceof Error ? err.message : 'Export failed.');
             }
@@ -1268,6 +1370,8 @@ export default function App() {
           onUpdateDrawnMeta={handleUpdateDrawnMeta}
           onUpdateDrawnCoords={handleDrawnFeatureUpdate}
           onDeleteDrawnFeature={handleDeleteDrawnFeature}
+          onDuplicateDrawnFeature={handleDuplicateDrawnFeature}
+          onClearAllDrawn={handleClearAllDrawn}
           onFlyToDrawnFeature={(feat) => {
             handleFlyToDrawnFeature(feat);
             collapseIfMobile();
@@ -1474,6 +1578,11 @@ export default function App() {
               setSelectedVertexIndex(vIdx ?? null);
             }}
             onDrawnFeatureDelete={handleDeleteDrawnFeature}
+            onStartEditMode={(id) => {
+              setSelectedDrawnId(id);
+              setSelectedVertexIndex(null);
+              setSurveyTool('edit');
+            }}
             onFinishEditMode={() => {
               setSurveyTool('none');
               setSelectedVertexIndex(null);
@@ -1867,6 +1976,105 @@ export default function App() {
             </div>
           )}
 
+          {/* Export Delivery Toast (Save File / Native Share / Copy Text — reliable on Android & Browser) */}
+          {exportToast && (
+            <div className="absolute top-14 md:top-16 inset-x-2.5 md:inset-x-auto md:end-3 z-30 md:w-80 rounded-lg md:rounded-none border border-emerald-500/50 bg-[#0B1614]/96 backdrop-blur-md px-3 py-2.5 text-xs text-emerald-100 shadow-2xl space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 font-semibold text-emerald-300">
+                    <Check className="w-3.5 h-3.5 shrink-0" />
+                    <span>{t.exportReadyToast}</span>
+                    <span className="font-mono text-[10px] uppercase text-emerald-200/80 ltr-nums">
+                      ({exportToast.format})
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-[11px] font-mono text-slate-200 truncate ltr-nums">
+                    {exportToast.filename}
+                  </div>
+                  <div className="text-[10px] text-slate-400 font-mono ltr-nums">
+                    {exportToast.featureCount} {t.featuresCount} · {(exportToast.sizeBytes / 1024).toFixed(1)} KB
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setExportToast(null)}
+                  className="p-0.5 text-slate-400 hover:text-white shrink-0"
+                  aria-label="Close"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5 pt-0.5">
+                <a
+                  href={exportToast.url}
+                  download={exportToast.filename}
+                  rel="noopener"
+                  className="flex-1 flex items-center justify-center gap-1 bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1.5 text-[11px] font-medium text-white transition-colors"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>{t.exportDownloadBtn}</span>
+                </a>
+                {exportToast.isNativeShareSupported && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const status = await shareExportedFile(exportToast);
+                      if (status === 'shared') {
+                        showError(t.exportSharedToast);
+                      }
+                    }}
+                    className="flex items-center justify-center gap-1 border border-cyan-500/50 bg-cyan-500/15 hover:bg-cyan-500/25 px-2.5 py-1.5 text-[11px] font-medium text-cyan-200"
+                  >
+                    <Share2 className="w-3 h-3" />
+                    <span>{t.exportShareBtn}</span>
+                  </button>
+                )}
+                {exportToast.textContent && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(exportToast.textContent!);
+                        setExportToastCopied(true);
+                        setTimeout(() => setExportToastCopied(false), 2000);
+                      } catch {
+                        // ignore clipboard failure
+                      }
+                    }}
+                    className="flex items-center justify-center gap-1 border border-slate-700 bg-slate-900 hover:bg-slate-800 px-2 py-1.5 text-[11px] text-slate-200"
+                    title={t.exportCopyBtn}
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>{exportToastCopied ? t.copiedLabel : t.exportCopyBtn}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Undo Delete Toast */}
+          {undoDeleteState && (
+            <div className="absolute bottom-14 md:bottom-12 left-1/2 -translate-x-1/2 z-30 flex items-center gap-3 rounded-lg md:rounded-none border border-amber-500/60 bg-[#1A150D]/95 backdrop-blur-md px-3 py-2 text-xs text-amber-100 shadow-2xl max-w-[92%]">
+              <span className="truncate">{undoDeleteState.label}</span>
+              <button
+                type="button"
+                onClick={handleUndoDelete}
+                className="flex items-center gap-1 px-2.5 py-1 bg-amber-600 hover:bg-amber-500 text-white font-semibold shrink-0"
+              >
+                <Undo2 className="w-3 h-3" />
+                <span>{t.undoBtn}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setUndoDeleteState(null)}
+                className="p-0.5 text-amber-300/70 hover:text-white shrink-0"
+                aria-label="Close"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Interactive Elevation Profile Tray */}
           {profileResult && (
             <div className="absolute bottom-10 md:bottom-12 start-2.5 end-2.5 md:start-3 md:end-3 z-20 pointer-events-none">
@@ -1960,6 +2168,9 @@ export default function App() {
                         {telemetry.cursorElev !== null ? `${telemetry.cursorElev} m` : '—'}
                       </strong>
                     </span>
+                    <span className="shrink-0 border border-slate-700/80 bg-[#0D1219] px-1.5 py-0.2 text-[10px] font-mono text-amber-300 ltr-nums">
+                      {t.zoomLabel}{(telemetry.zoomLevel ?? 12).toFixed(1)}
+                    </span>
                   </div>
                   <span className="text-slate-500 shrink-0">
                     {telemetryExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
@@ -2014,6 +2225,9 @@ export default function App() {
                         ? `${(telemetry.camAlt / 1000).toFixed(2)} km`
                         : `${telemetry.camAlt} m`}
                     </strong>
+                  </span>
+                  <span className="border border-slate-700/80 bg-[#0D1219] px-1.5 py-0.5 text-[10px] font-mono text-amber-300 ltr-nums">
+                    {t.zoomLabel} {(telemetry.zoomLevel ?? 12).toFixed(1)}
                   </span>
                   <span className="hidden lg:inline font-mono ltr-nums">
                     {t.hdgLabel} {telemetry.camHeadingDeg}° · {t.pitchLabel} {telemetry.camPitchDeg}°

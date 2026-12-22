@@ -255,6 +255,26 @@ export interface Translations {
   geomPointsShort: string;
   geomLinesShort: string;
   geomPolygonsShort: string;
+  // Export delivery, Z20-Z22 zoom, tap-to-delete & undo
+  toolDelete: string;
+  toolDeleteHint: string;
+  deleteHintBar: string;
+  deletedToast: string;
+  clearedAllToast: string;
+  undoBtn: string;
+  clearAllDrawn: string;
+  confirmClearAll: string;
+  duplicateBtn: string;
+  exportReadyToast: string;
+  exportDownloadBtn: string;
+  exportShareBtn: string;
+  exportCopyBtn: string;
+  exportCopiedToast: string;
+  exportSharedToast: string;
+  zoomLabel: string;
+  maxZoomSelector: string;
+  overzoomHint: string;
+  copyCoordsShort: string;
 }
 
 const EN: Translations = {
@@ -502,6 +522,25 @@ const EN: Translations = {
   geomPointsShort: 'PT',
   geomLinesShort: 'LN',
   geomPolygonsShort: 'PG',
+  toolDelete: 'Delete on Tap',
+  toolDeleteHint: 'Tap any drawn point, line, or polygon to delete it',
+  deleteHintBar: 'Tap any drawn shape on map to delete it',
+  deletedToast: 'Deleted',
+  clearedAllToast: 'Cleared all drawn features',
+  undoBtn: 'Undo',
+  clearAllDrawn: 'Clear All',
+  confirmClearAll: 'Confirm?',
+  duplicateBtn: 'Duplicate',
+  exportReadyToast: 'Export ready',
+  exportDownloadBtn: 'Save File',
+  exportShareBtn: 'Share',
+  exportCopyBtn: 'Copy',
+  exportCopiedToast: 'Export copied to clipboard',
+  exportSharedToast: 'Export shared',
+  zoomLabel: 'Z',
+  maxZoomSelector: 'Tile Max Z',
+  overzoomHint: 'Smooth overzoom to Z22',
+  copyCoordsShort: 'Copy Coords',
 };
 
 const AR: Translations = {
@@ -749,6 +788,25 @@ const AR: Translations = {
   geomPointsShort: 'نقطة',
   geomLinesShort: 'خط',
   geomPolygonsShort: 'مضلع',
+  toolDelete: 'حذف باللمس',
+  toolDeleteHint: 'اضغط على أي عنصر مرسوم في الخريطة لحذفه فوراً',
+  deleteHintBar: 'اضغط على أي عنصر مرسوم على الخريطة لحذفه',
+  deletedToast: 'تم الحذف',
+  clearedAllToast: 'تم مسح جميع العناصر المرسومة',
+  undoBtn: 'تراجع',
+  clearAllDrawn: 'مسح الكل',
+  confirmClearAll: 'تأكيد؟',
+  duplicateBtn: 'نسخ العنصر',
+  exportReadyToast: 'الملف جاهز للتصدير',
+  exportDownloadBtn: 'حفظ الملف',
+  exportShareBtn: 'مشاركة',
+  exportCopyBtn: 'نسخ النص',
+  exportCopiedToast: 'تم نسخ محتوى التصدير إلى الحافظة',
+  exportSharedToast: 'تمت مشاركة الملف بنجاح',
+  zoomLabel: 'Z',
+  maxZoomSelector: 'أقصى Z للبلاطات',
+  overzoomHint: 'تكبير فائق حتى Z22',
+  copyCoordsShort: 'نسخ الإحداثيات',
 };
 
 export const TRANSLATIONS: Record<Locale, Translations> = {

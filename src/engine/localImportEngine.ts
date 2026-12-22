@@ -264,18 +264,17 @@ export async function parseDxfFileStreaming(
   const flushEntity = () => {
     if (!curType) return;
     const resolvedColor = getDxfColor(curColor, curTrueColor, curLayer);
-    const baseProps: Record<string, string | number | boolean | null> = {
-      entityType: curType,
-      layer: curLayer,
-      stroke: resolvedColor,
-    };
+    const isHuge = rawFeatures.length > 35000;
+    const baseProps: Record<string, string | number | boolean | null> = isHuge
+      ? { layer: curLayer, stroke: resolvedColor }
+      : { entityType: curType, layer: curLayer, stroke: resolvedColor };
 
     if (curType === 'POINT') {
       trackCoord(x1, y1);
       rawFeatures.push({
         type: 'Point',
         coords: [[x1, y1, z1]],
-        props: { ...baseProps, elevation: Number(z1.toFixed(3)) },
+        props: isHuge ? baseProps : { ...baseProps, elevation: Number(z1.toFixed(3)) },
       });
     } else if (curType === 'TEXT' || curType === 'MTEXT') {
       trackCoord(x1, y1);
@@ -285,10 +284,11 @@ export async function parseDxfFileStreaming(
         props: {
           ...baseProps,
           label: textVal.replace(/\\[A-Za-z][^;]*;/g, '').replace(/[{}]/g, '').trim() || 'CAD',
-          elevation: Number(z1.toFixed(3)),
+          ...(isHuge ? {} : { elevation: Number(z1.toFixed(3)) }),
         },
       });
     } else if (curType === 'LINE') {
+      if (x1 === x2 && y1 === y2 && z1 === z2) return;
       trackCoord(x1, y1);
       trackCoord(x2, y2);
       rawFeatures.push({
@@ -635,7 +635,7 @@ export async function parseDxfFileStreaming(
       });
     }
 
-    if (i > 0 && i % 25000 === 0) {
+    if (i > 0 && i % 20000 === 0) {
       onProgress?.(78 + Math.round((i / totalRaw) * 20), 'PROJ');
       await yieldToUi();
     }
@@ -755,8 +755,8 @@ export async function parseSurveyTableFileStreaming(
         checkedAutoCrs = true;
       }
 
-      // Avoid storing bloated property dictionaries when importing huge >50k point clouds
-      const compactProps = features.length > 50000;
+      // Avoid storing bloated property dictionaries when importing huge >35k point clouds
+      const compactProps = features.length > 35000;
       const props: Record<string, string | number | boolean | null> = {};
       if (!compactProps) {
         for (let c = 0; c < headers.length; c++) {
@@ -1253,8 +1253,9 @@ export async function importDatasetLocally(
   }
 
   if (ext === '.geojson' || ext === '.json') {
-    onProgress?.(20, 'GEOJSON');
+    onProgress?.(15, 'GEOJSON');
     const text = await file.text();
+    await yieldToUi();
     const parsed = JSON.parse(text) as Record<string, unknown>;
     const url = URL.createObjectURL(file);
     registerSessionObjectUrl(datasetId, url);
@@ -1278,11 +1279,28 @@ export async function importDatasetLocally(
       return record;
     }
 
+    const rawFeats = Array.isArray((parsed as { features?: unknown[] }).features)
+      ? ((parsed as { features: Array<{ properties?: Record<string, unknown>; geometry?: unknown }> }).features)
+      : undefined;
+    // Strip bloated secondary attributes on huge GeoJSONs (>40k features) to keep mobile RAM lean
+    if (rawFeats && rawFeats.length > 40000) {
+      onProgress?.(70, 'COMPACT');
+      for (let i = 0; i < rawFeats.length; i++) {
+        const p = rawFeats[i]?.properties;
+        if (p && typeof p === 'object') {
+          const lean: Record<string, unknown> = {};
+          for (const k of ['name', 'label', 'layer', 'LAYER', 'folder', 'stroke', 'color', 'fill', 'marker-color', 'elevation']) {
+            if (p[k] !== undefined) lean[k] = p[k];
+          }
+          rawFeats[i].properties = lean;
+        }
+        if (i > 0 && i % 25000 === 0) await yieldToUi();
+      }
+    }
+
     registerSessionParsedData(datasetId, parsed);
     onProgress?.(100, 'DONE');
-    const count = Array.isArray((parsed as { features?: unknown[] }).features)
-      ? (parsed as { features: unknown[] }).features.length
-      : undefined;
+    const count = rawFeats?.length;
 
     const record: LocalDatasetRecord = {
       id: datasetId,

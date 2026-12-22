@@ -441,10 +441,22 @@ export function triggerTextDownload(content: string, filename: string, mimeType:
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
+  a.rel = 'noopener';
+  a.style.display = 'none';
   document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  try {
+    a.click();
+  } catch {
+    // Fallback handled by caller toast link/share button
+  }
+  setTimeout(() => {
+    try {
+      if (a.parentNode) a.parentNode.removeChild(a);
+    } catch {
+      // ignore
+    }
+  }, 2000);
+  setTimeout(() => URL.revokeObjectURL(url), 120000);
 }
 
 export function formatLength(meters: number): string {

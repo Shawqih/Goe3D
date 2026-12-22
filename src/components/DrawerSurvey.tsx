@@ -4,6 +4,7 @@ import {
   ChevronUp,
   Circle,
   Compass,
+  Copy,
   Crosshair,
   Download,
   Eraser,
@@ -67,9 +68,11 @@ interface DrawerSurveyProps {
   ) => void;
   onUpdateDrawnCoords: (id: string, coords: DrawnCoord[]) => void;
   onDeleteDrawnFeature: (id: string) => void;
+  onDuplicateDrawnFeature?: (id: string) => void;
+  onClearAllDrawn?: () => void;
   onFlyToDrawnFeature: (feature: DrawnFeature) => void;
   onAddPointByCoords: (lat: number, lon: number, elev: number, name?: string) => void;
-  onExportDrawn: (format: ExportFormatId) => void;
+  onExportDrawn: (format: ExportFormatId) => Promise<void> | void;
   activeDemName?: string | null;
   cutFillResult?: CutFillResult | null;
   onRecalcCutFill?: (designElevation: number | null) => void;
@@ -118,6 +121,8 @@ export function DrawerSurvey({
   onUpdateDrawnMeta,
   onUpdateDrawnCoords,
   onDeleteDrawnFeature,
+  onDuplicateDrawnFeature,
+  onClearAllDrawn,
   onFlyToDrawnFeature,
   onAddPointByCoords,
   onExportDrawn,
@@ -149,6 +154,8 @@ export function DrawerSurvey({
   const [cogoVVal, setCogoVVal] = useState('0');
 
   const [designElevInput, setDesignElevInput] = useState('');
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [exportingFormat, setExportingFormat] = useState<ExportFormatId | null>(null);
 
   const analysisTools: Array<{
     id: SurveyToolMode;
@@ -177,6 +184,7 @@ export function DrawerSurvey({
     { id: 'draw-circle', label: t.toolDrawCircle, hint: t.toolDrawCircleHint, icon: Circle },
     { id: 'draw-rect', label: t.toolDrawRect, hint: t.toolDrawRectHint, icon: Square },
     { id: 'edit', label: t.toolEdit, hint: t.toolEditHint, icon: Pencil },
+    { id: 'delete', label: t.toolDelete, hint: t.toolDeleteHint, icon: Trash2 },
   ];
 
   const formatUtc = (h: number) => {
@@ -259,22 +267,37 @@ export function DrawerSurvey({
                 const Icon = tool.icon;
                 const active = surveyTool === tool.id;
                 const isEdit = tool.id === 'edit';
+                const isDelete = tool.id === 'delete';
                 return (
                   <button
                     key={tool.id}
                     type="button"
                     onClick={() => onSelectTool(tool.id)}
                     className={`flex flex-col items-start gap-1 px-2.5 py-2 border text-start transition-colors ${
+                      isDelete ? 'col-span-2 flex-row items-center gap-2' : ''
+                    } ${
                       active
-                        ? isEdit
-                          ? 'border-amber-500/80 bg-amber-500/15 text-amber-100'
-                          : 'border-cyan-500/80 bg-cyan-500/15 text-white'
-                        : 'border-slate-800 bg-[#090C10] text-slate-300 hover:border-slate-700'
+                        ? isDelete
+                          ? 'border-rose-500/80 bg-rose-500/20 text-rose-100'
+                          : isEdit
+                            ? 'border-amber-500/80 bg-amber-500/15 text-amber-100'
+                            : 'border-cyan-500/80 bg-cyan-500/15 text-white'
+                        : isDelete
+                          ? 'border-rose-500/30 bg-[#090C10] text-rose-300 hover:border-rose-500/60'
+                          : 'border-slate-800 bg-[#090C10] text-slate-300 hover:border-slate-700'
                     }`}
                   >
                     <Icon
-                      className={`w-4 h-4 ${
-                        active ? (isEdit ? 'text-amber-400' : 'text-cyan-400') : 'text-slate-500'
+                      className={`w-4 h-4 shrink-0 ${
+                        active
+                          ? isDelete
+                            ? 'text-rose-400'
+                            : isEdit
+                              ? 'text-amber-400'
+                              : 'text-cyan-400'
+                          : isDelete
+                            ? 'text-rose-400/80'
+                            : 'text-slate-500'
                       }`}
                     />
                     <div className="text-[11px] font-medium leading-tight">{tool.label}</div>
@@ -524,7 +547,31 @@ export function DrawerSurvey({
           <div className="p-2.5 space-y-2.5">
             {drawnFeatures.length > 0 && (
               <div className="space-y-1.5">
-                <div className="text-[10px] font-medium text-slate-400">{t.exportFormatsTitle}</div>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[10px] font-medium text-slate-400">{t.exportFormatsTitle}</div>
+                  {onClearAllDrawn && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!confirmClearAll) {
+                          setConfirmClearAll(true);
+                          setTimeout(() => setConfirmClearAll(false), 4000);
+                          return;
+                        }
+                        setConfirmClearAll(false);
+                        onClearAllDrawn();
+                      }}
+                      className={`flex items-center gap-1 px-2 py-0.5 text-[10px] border transition-colors ${
+                        confirmClearAll
+                          ? 'border-rose-500 bg-rose-600 text-white'
+                          : 'border-rose-500/35 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20'
+                      }`}
+                    >
+                      <Trash2 className="w-2.5 h-2.5" />
+                      <span>{confirmClearAll ? t.confirmClearAll : t.clearAllDrawn}</span>
+                    </button>
+                  )}
+                </div>
                 <div className="grid grid-cols-4 gap-1">
                   {(
                     [
@@ -541,11 +588,19 @@ export function DrawerSurvey({
                     <button
                       key={btn.id}
                       type="button"
-                      onClick={() => onExportDrawn(btn.id)}
-                      className="flex flex-col items-center justify-center gap-0.5 border border-slate-700 bg-[#090C10] hover:border-cyan-500/60 py-1.5 px-1 text-[10px] font-medium text-slate-200 transition-colors"
+                      disabled={exportingFormat === btn.id}
+                      onClick={async () => {
+                        setExportingFormat(btn.id);
+                        try {
+                          await onExportDrawn(btn.id);
+                        } finally {
+                          setExportingFormat(null);
+                        }
+                      }}
+                      className="flex flex-col items-center justify-center gap-0.5 border border-slate-700 bg-[#090C10] hover:border-cyan-500/60 disabled:opacity-50 py-1.5 px-1 text-[10px] font-medium text-slate-200 transition-colors"
                     >
                       <Download className={`w-3 h-3 ${btn.color}`} />
-                      <span className="ltr-nums">{btn.label}</span>
+                      <span className="ltr-nums">{exportingFormat === btn.id ? '...' : btn.label}</span>
                     </button>
                   ))}
                 </div>
@@ -625,6 +680,16 @@ export function DrawerSurvey({
                           >
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
+                          {onDuplicateDrawnFeature && (
+                            <button
+                              type="button"
+                              onClick={() => onDuplicateDrawnFeature(feat.id)}
+                              className="p-1 text-slate-400 hover:text-emerald-300"
+                              title={t.duplicateBtn}
+                            >
+                              <Copy className="w-3 h-3" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onFlyToDrawnFeature(feat)}

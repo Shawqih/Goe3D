@@ -17,7 +17,8 @@ export type SurveyToolMode =
   | 'draw-polygon'
   | 'draw-circle'
   | 'draw-rect'
-  | 'edit';
+  | 'edit'
+  | 'delete';
 
 export interface ImageryProviderConfig {
   id: string;
@@ -157,6 +158,7 @@ export interface LiveTelemetry {
   camHeadingDeg: number;
   camPitchDeg: number;
   projectionLabel: string;
+  zoomLevel?: number;
 }
 
 export interface ProbeResult {

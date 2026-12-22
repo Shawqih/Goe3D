@@ -34,6 +34,7 @@ interface DrawerProvidersProps {
   activeImageryId: string;
   onSelectImagery: (id: string) => void;
   onAddImagery: (config: ImageryProviderConfig) => void;
+  onChangeImageryMaxZoom?: (id: string, maxZoom: number) => void;
   terrainList: TerrainProviderConfig[];
   activeTerrainId: string;
   onSelectTerrain: (id: string) => void;
@@ -74,6 +75,7 @@ export function DrawerProviders({
   activeImageryId,
   onSelectImagery,
   onAddImagery,
+  onChangeImageryMaxZoom,
   terrainList,
   activeTerrainId,
   onSelectTerrain,
@@ -113,6 +115,7 @@ export function DrawerProviders({
   const [imgUrl, setImgUrl] = useState('');
   const [imgWmsLayer, setImgWmsLayer] = useState('');
   const [imgAttr, setImgAttr] = useState('');
+  const [imgMaxZoom, setImgMaxZoom] = useState<number>(22);
 
   const [showAddTerrain, setShowAddTerrain] = useState(false);
   const [terName, setTerName] = useState('');
@@ -159,12 +162,13 @@ export function DrawerProviders({
       layers: imgKind === 'wms' ? imgWmsLayer.trim() || '0' : undefined,
       attribution: imgAttr.trim() || 'Custom Imagery Provider',
       license: 'Provider License',
-      maximumLevel: 19,
+      maximumLevel: imgMaxZoom,
     });
     setImgName('');
     setImgUrl('');
     setImgWmsLayer('');
     setImgAttr('');
+    setImgMaxZoom(22);
     setShowAddImagery(false);
   };
 
@@ -209,24 +213,51 @@ export function DrawerProviders({
           {imageryList.map((item) => {
             const active = item.id === activeImageryId;
             return (
-              <button
+              <div
                 key={item.id}
-                type="button"
-                onClick={() => onSelectImagery(item.id)}
-                className={`w-full text-start px-3 py-2.5 transition-colors ${
+                className={`px-3 py-2.5 transition-colors ${
                   active ? 'bg-cyan-500/10 text-white' : 'hover:bg-slate-800/40 text-slate-300'
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-medium truncate">{item.name}</span>
-                  <span className={`text-[11px] font-mono shrink-0 ${active ? 'text-cyan-400' : 'text-slate-500'}`}>
-                    {active ? t.activeBadge : item.kind.toUpperCase()}
-                  </span>
-                </div>
-                <div className="mt-1 text-[11px] text-slate-500 truncate">
-                  {item.license} · {t.maxZoom} {item.maximumLevel}
-                </div>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectImagery(item.id)}
+                  className="w-full text-start"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium truncate">{item.name}</span>
+                    <span className={`text-[11px] font-mono shrink-0 ${active ? 'text-cyan-400' : 'text-slate-500'}`}>
+                      {active ? t.activeBadge : item.kind.toUpperCase()}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[11px] text-slate-500 truncate ltr-nums">
+                    {item.license} · {t.maxZoom} {item.maximumLevel}
+                  </div>
+                </button>
+                {active && onChangeImageryMaxZoom && item.kind !== 'local-xyz' && (
+                  <div className="mt-2 pt-2 border-t border-slate-800/70 flex items-center justify-between gap-2">
+                    <span className="text-[10px] text-slate-400 truncate" title={t.overzoomHint}>
+                      {t.maxZoomSelector}
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0 ltr-nums">
+                      {[19, 20, 22].map((zVal) => (
+                        <button
+                          key={zVal}
+                          type="button"
+                          onClick={() => onChangeImageryMaxZoom(item.id, zVal)}
+                          className={`px-2 py-0.5 text-[10px] font-mono border transition-colors ${
+                            item.maximumLevel === zVal
+                              ? 'border-cyan-500 bg-cyan-500/20 text-cyan-200'
+                              : 'border-slate-700 bg-[#090C10] text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          Z{zVal}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
             );
           })}
         </div>
@@ -291,6 +322,25 @@ export function DrawerProviders({
               onChange={(e) => setImgAttr(e.target.value)}
               className="w-full border border-slate-700 bg-[#090C10] px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
             />
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-400">{t.maxZoomSelector}</span>
+              <div className="flex items-center gap-1 ltr-nums">
+                {[18, 19, 20, 21, 22].map((z) => (
+                  <button
+                    key={z}
+                    type="button"
+                    onClick={() => setImgMaxZoom(z)}
+                    className={`px-2 py-0.5 text-[10px] font-mono border ${
+                      imgMaxZoom === z
+                        ? 'border-cyan-500 bg-cyan-500/20 text-cyan-200'
+                        : 'border-slate-700 bg-[#090C10] text-slate-400'
+                    }`}
+                  >
+                    Z{z}
+                  </button>
+                ))}
+              </div>
+            </div>
             <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"

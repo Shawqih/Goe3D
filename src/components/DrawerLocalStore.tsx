@@ -13,7 +13,7 @@ interface DrawerLocalStoreProps {
   onDeleteDataset: (record: LocalDatasetRecord) => void;
 }
 
-const DIRECT_LOCAL_THRESHOLD_BYTES = 45 * 1024 * 1024;
+const DIRECT_LOCAL_THRESHOLD_BYTES = 15 * 1024 * 1024;
 
 const CRS_OPTIONS = [
   { value: 'auto', label: 'Auto (WGS84 / Web Mercator)' },

@@ -142,6 +142,45 @@ export function normalizeCssColorHex(input: unknown): string | null {
   return null;
 }
 
+/**
+ * Convert a CSS hex color (`#RRGGBB`) to a 24-bit AutoCAD TrueColor integer (DXF group 420).
+ */
+export function hexToRgbInt(input: unknown): number | null {
+  const norm = normalizeCssColorHex(input);
+  if (!norm) return null;
+  const parsed = parseInt(norm.slice(1), 16);
+  return Number.isFinite(parsed) ? parsed & 0xffffff : null;
+}
+
+/**
+ * Find the closest standard AutoCAD ACI index (1..255) for any `#RRGGBB` color.
+ */
+export function nearestAciFromHex(input: unknown, fallback = 4): number {
+  const rgb = hexToRgbInt(input);
+  if (rgb === null) return fallback;
+  const r = (rgb >> 16) & 0xff;
+  const g = (rgb >> 8) & 0xff;
+  const b = rgb & 0xff;
+
+  let bestIdx = fallback;
+  let bestDist = Infinity;
+  for (let i = 1; i <= 255; i++) {
+    const hex = aciToHex(i);
+    if (!hex) continue;
+    const v = parseInt(hex.slice(1), 16);
+    const dr = r - ((v >> 16) & 0xff);
+    const dg = g - ((v >> 8) & 0xff);
+    const db = b - (v & 0xff);
+    const d = dr * dr + dg * dg + db * db;
+    if (d < bestDist) {
+      bestDist = d;
+      bestIdx = i;
+      if (d === 0) break;
+    }
+  }
+  return bestIdx;
+}
+
 export const QUICK_LAYER_SWATCHES = [
   '#EF4444', // Red
   '#F59E0B', // Amber
