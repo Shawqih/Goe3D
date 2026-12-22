@@ -271,6 +271,11 @@ export interface Translations {
   exportCopyBtn: string;
   exportCopiedToast: string;
   exportSharedToast: string;
+  exportSavedStatus: string;
+  exportStartedStatus: string;
+  exportFailedStatus: string;
+  exportSavingBtn: string;
+  exportSavedBtn: string;
   zoomLabel: string;
   maxZoomSelector: string;
   overzoomHint: string;
@@ -537,6 +542,11 @@ const EN: Translations = {
   exportCopyBtn: 'Copy',
   exportCopiedToast: 'Export copied to clipboard',
   exportSharedToast: 'Export shared',
+  exportSavedStatus: 'Saved to',
+  exportStartedStatus: 'Download started — check your Downloads folder',
+  exportFailedStatus: 'Direct save blocked — use Share or Copy',
+  exportSavingBtn: 'Saving...',
+  exportSavedBtn: 'Saved',
   zoomLabel: 'Z',
   maxZoomSelector: 'Tile Max Z',
   overzoomHint: 'Smooth overzoom to Z22',
@@ -803,6 +813,11 @@ const AR: Translations = {
   exportCopyBtn: 'نسخ النص',
   exportCopiedToast: 'تم نسخ محتوى التصدير إلى الحافظة',
   exportSharedToast: 'تمت مشاركة الملف بنجاح',
+  exportSavedStatus: 'تم الحفظ في',
+  exportStartedStatus: 'بدأ تنزيل الملف — تحقّق من مجلد التنزيلات',
+  exportFailedStatus: 'تعذّر الحفظ المباشر — جرّب زر مشاركة أو نسخ',
+  exportSavingBtn: 'جاري الحفظ...',
+  exportSavedBtn: 'تم الحفظ',
   zoomLabel: 'Z',
   maxZoomSelector: 'أقصى Z للبلاطات',
   overzoomHint: 'تكبير فائق حتى Z22',

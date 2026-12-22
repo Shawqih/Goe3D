@@ -17,7 +17,44 @@ export interface ExportDeliveryResult {
   blob: Blob;
   textContent?: string;
   isNativeShareSupported: boolean;
+  isAndroidNative: boolean;
   triggeredAutoDownload: boolean;
+  savedLocation?: string;
+}
+
+export interface ExportSaveOutcome {
+  ok: boolean;
+  method: 'android-native' | 'file-picker' | 'browser-download' | 'data-uri' | 'cancelled' | 'error';
+  location?: string;
+  error?: string;
+}
+
+interface GeoSurveyNativeBridgeApi {
+  isAvailable?: () => boolean;
+  beginFileSave?: (filename: string, mimeType: string) => string;
+  appendFileChunk?: (token: string, base64Chunk: string) => boolean;
+  commitFileSave?: (token: string, shareInstead: boolean) => string;
+  abortFileSave?: (token: string) => void;
+  copyText?: (text: string) => boolean;
+}
+
+function getAndroidNativeBridge(): GeoSurveyNativeBridgeApi | null {
+  if (typeof window === 'undefined') return null;
+  const candidate = (window as unknown as { GeoSurveyNativeBridge?: GeoSurveyNativeBridgeApi })
+    .GeoSurveyNativeBridge;
+  if (
+    candidate &&
+    typeof candidate.beginFileSave === 'function' &&
+    typeof candidate.appendFileChunk === 'function' &&
+    typeof candidate.commitFileSave === 'function'
+  ) {
+    return candidate;
+  }
+  return null;
+}
+
+export function isAndroidNativeExportAvailable(): boolean {
+  return getAndroidNativeBridge() !== null;
 }
 
 export interface ExportFeature {
@@ -728,7 +765,104 @@ export async function exportFeaturesToShapefileZip(
   return zip.generateAsync({ type: 'blob' });
 }
 
-export async function shareExportedFile(result: ExportDeliveryResult): Promise<'shared' | 'unsupported' | 'cancelled'> {
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    const slice = bytes.subarray(i, Math.min(i + step, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+async function transferBlobToAndroidBridge(
+  bridge: GeoSurveyNativeBridgeApi,
+  blob: Blob,
+  filename: string,
+  mimeType: string,
+  shareInstead: boolean
+): Promise<{ ok: boolean; path?: string; error?: string }> {
+  const token = bridge.beginFileSave!(filename, mimeType);
+  if (!token) {
+    return { ok: false, error: 'Failed to open Android export buffer.' };
+  }
+  try {
+    // 192 KB raw chunks (multiple of 3 bytes so Base64 has zero internal padding!)
+    const CHUNK_SIZE = 192 * 1024;
+    const total = blob.size;
+    for (let offset = 0; offset < total; offset += CHUNK_SIZE) {
+      const part = blob.slice(offset, Math.min(offset + CHUNK_SIZE, total));
+      const buf = new Uint8Array(await part.arrayBuffer());
+      const b64 = bytesToBase64(buf);
+      const ok = bridge.appendFileChunk!(token, b64);
+      if (!ok) {
+        bridge.abortFileSave?.(token);
+        return { ok: false, error: 'Failed to stream export chunk to Android storage.' };
+      }
+    }
+    const rawResp = bridge.commitFileSave!(token, shareInstead);
+    try {
+      const parsed = JSON.parse(rawResp) as { ok?: boolean; path?: string; error?: string };
+      return { ok: Boolean(parsed.ok), path: parsed.path, error: parsed.error };
+    } catch {
+      return { ok: true, path: filename };
+    }
+  } catch (err) {
+    bridge.abortFileSave?.(token);
+    return { ok: false, error: err instanceof Error ? err.message : 'Android export bridge error.' };
+  }
+}
+
+export async function copyTextSafe(text: string): Promise<boolean> {
+  if (!text) return false;
+  // 1. Modern Clipboard API
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to native bridge / execCommand
+    }
+  }
+  // 2. Android WebView Native ClipboardManager
+  const bridge = getAndroidNativeBridge();
+  if (bridge && typeof bridge.copyText === 'function') {
+    try {
+      if (bridge.copyText(text)) return true;
+    } catch {
+      // Fall through to textarea copy
+    }
+  }
+  // 3. Legacy textarea fallback (works in restricted WebViews & iframes)
+  if (typeof document !== 'undefined') {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', 'true');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export async function shareExportedFile(
+  result: ExportDeliveryResult
+): Promise<'shared' | 'unsupported' | 'cancelled'> {
+  const bridge = getAndroidNativeBridge();
+  if (bridge) {
+    const res = await transferBlobToAndroidBridge(bridge, result.blob, result.filename, result.mimeType, true);
+    return res.ok ? 'shared' : 'unsupported';
+  }
   if (typeof navigator === 'undefined' || typeof navigator.share !== 'function' || typeof File !== 'function') {
     return 'unsupported';
   }
@@ -756,7 +890,6 @@ export function triggerBlobDownloadSafe(blob: Blob, filename: string): { url: st
       const a = document.createElement('a');
       a.href = url;
       a.download = filename;
-      a.rel = 'noopener';
       a.style.display = 'none';
       document.body.appendChild(a);
       a.click();
@@ -767,7 +900,7 @@ export function triggerBlobDownloadSafe(blob: Blob, filename: string): { url: st
         } catch {
           // ignore
         }
-      }, 2500);
+      }, 3000);
     } catch {
       triggered = false;
     }
@@ -775,6 +908,112 @@ export function triggerBlobDownloadSafe(blob: Blob, filename: string): { url: st
   // Keep Blob URL alive long enough for Android/mobile Chrome download managers & manual retry button
   setTimeout(() => URL.revokeObjectURL(url), 180000);
   return { url, triggered };
+}
+
+function triggerDataUriDownloadFallback(blob: Blob, filename: string, mimeType: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (typeof document === 'undefined' || blob.size > 1.8 * 1024 * 1024) {
+      resolve(false);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const resultStr = typeof reader.result === 'string' ? reader.result : '';
+        if (!resultStr) {
+          resolve(false);
+          return;
+        }
+        const a = document.createElement('a');
+        a.href = resultStr.startsWith('data:') ? resultStr : `data:${mimeType};base64,${resultStr}`;
+        a.download = filename;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => {
+          try {
+            if (a.parentNode) a.parentNode.removeChild(a);
+          } catch {
+            // ignore
+          }
+        }, 2500);
+        resolve(true);
+      } catch {
+        resolve(false);
+      }
+    };
+    reader.onerror = () => resolve(false);
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function saveExportedFile(result: ExportDeliveryResult): Promise<ExportSaveOutcome> {
+  // 1. Capacitor Android APK native MediaStore.Downloads bridge
+  const bridge = getAndroidNativeBridge();
+  if (bridge) {
+    const res = await transferBlobToAndroidBridge(bridge, result.blob, result.filename, result.mimeType, false);
+    if (res.ok) {
+      return {
+        ok: true,
+        method: 'android-native',
+        location: res.path || `Downloads/GeoSurvey/${result.filename}`,
+      };
+    }
+    return { ok: false, method: 'error', error: res.error || 'Android native save failed.' };
+  }
+
+  // 2. Desktop File System Access API (Save As dialog — gives confirmed save outside cross-origin iframes)
+  if (typeof window !== 'undefined' && 'showSaveFilePicker' in window) {
+    const isCrossOriginFrame = (() => {
+      try {
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
+    if (!isCrossOriginFrame) {
+      try {
+        const extMatch = result.filename.match(/(\.[a-z0-9]+)$/i);
+        const ext = extMatch ? extMatch[1].toLowerCase() : '.txt';
+        const picker = (window as unknown as {
+          showSaveFilePicker: (opts: {
+            suggestedName: string;
+            types?: Array<{ description: string; accept: Record<string, string[]> }>;
+          }) => Promise<{
+            createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void> }>;
+          }>;
+        }).showSaveFilePicker;
+        const cleanMime = result.mimeType.split(';')[0].trim() || 'application/octet-stream';
+        const handle = await picker({
+          suggestedName: result.filename,
+          types: [{ description: result.format.toUpperCase(), accept: { [cleanMime]: [ext] } }],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(result.blob);
+        await writable.close();
+        return { ok: true, method: 'file-picker', location: result.filename };
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          return { ok: false, method: 'cancelled' };
+        }
+        // Any other error (SecurityError/NotAllowedError) falls through to Blob download
+      }
+    }
+  }
+
+  // 3. Fresh synchronous Blob URL download inside user click gesture
+  const { triggered } = triggerBlobDownloadSafe(result.blob, result.filename);
+  if (triggered) {
+    return { ok: true, method: 'browser-download', location: result.filename };
+  }
+
+  // 4. Data URI fallback for small files when Blob URL download throws
+  const dataOk = await triggerDataUriDownloadFallback(result.blob, result.filename, result.mimeType);
+  if (dataOk) {
+    return { ok: true, method: 'data-uri', location: result.filename };
+  }
+
+  return { ok: false, method: 'error', error: 'Browser blocked direct download. Use Share or Copy.' };
 }
 
 export async function downloadExportedFeatures(
@@ -834,19 +1073,39 @@ export async function downloadExportedFeatures(
     blob = await exportFeaturesToShapefileZip(features, baseName);
   }
 
-  const { url, triggered } = triggerBlobDownloadSafe(blob, filename);
+  const androidNative = isAndroidNativeExportAvailable();
+  let url = '';
+  let triggered = false;
+  let savedLocation: string | undefined;
+
+  if (androidNative) {
+    const bridge = getAndroidNativeBridge()!;
+    const nativeRes = await transferBlobToAndroidBridge(bridge, blob, filename, mimeType, false);
+    if (nativeRes.ok) {
+      triggered = true;
+      savedLocation = nativeRes.path || `Downloads/GeoSurvey/${filename}`;
+    }
+    url = URL.createObjectURL(blob);
+    setTimeout(() => URL.revokeObjectURL(url), 180000);
+  } else {
+    const dl = triggerBlobDownloadSafe(blob, filename);
+    url = dl.url;
+    triggered = dl.triggered;
+  }
+
   const canFileShare =
-    typeof navigator !== 'undefined' &&
-    typeof navigator.share === 'function' &&
-    typeof File === 'function' &&
-    (typeof navigator.canShare !== 'function' ||
-      (() => {
-        try {
-          return navigator.canShare({ files: [new File([blob], filename, { type: mimeType })] });
-        } catch {
-          return false;
-        }
-      })());
+    androidNative ||
+    (typeof navigator !== 'undefined' &&
+      typeof navigator.share === 'function' &&
+      typeof File === 'function' &&
+      (typeof navigator.canShare !== 'function' ||
+        (() => {
+          try {
+            return navigator.canShare({ files: [new File([blob], filename, { type: mimeType })] });
+          } catch {
+            return false;
+          }
+        })()));
 
   return {
     filename,
@@ -856,8 +1115,10 @@ export async function downloadExportedFeatures(
     sizeBytes: blob.size,
     url,
     blob,
-    textContent: textContent && textContent.length <= 250000 ? textContent : undefined,
+    textContent: textContent && textContent.length <= 500000 ? textContent : undefined,
     isNativeShareSupported: Boolean(canFileShare),
+    isAndroidNative: androidNative,
     triggeredAutoDownload: triggered,
+    savedLocation,
   };
 }

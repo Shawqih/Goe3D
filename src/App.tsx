@@ -42,9 +42,11 @@ import { ElevationProfileChart } from './components/ElevationProfileChart.tsx';
 import { checkBackendAvailable, safeFetchJson } from './engine/apiClient.ts';
 import { computeDrawnFeatureMetrics } from './engine/coordinateFormats.ts';
 import {
+  copyTextSafe,
   downloadExportedFeatures,
   drawnFeaturesToExportFeatures,
   geoJsonToExportFeatures,
+  saveExportedFile,
   shareExportedFile,
   type ExportDeliveryResult,
 } from './engine/geoExportEngine.ts';
@@ -255,6 +257,9 @@ export default function App() {
   const [toastError, setToastError] = useState<string | null>(null);
   const [exportToast, setExportToast] = useState<ExportDeliveryResult | null>(null);
   const [exportToastCopied, setExportToastCopied] = useState(false);
+  const [exportToastSaving, setExportToastSaving] = useState(false);
+  const [exportToastStatus, setExportToastStatus] = useState<string | null>(null);
+  const [exportToastSaved, setExportToastSaved] = useState(false);
   const [undoDeleteState, setUndoDeleteState] = useState<{
     items: Array<{ feature: DrawnFeature; index: number }>;
     label: string;
@@ -470,13 +475,23 @@ export default function App() {
       if (drawnFeatures.length === 0) return;
       try {
         setExportToastCopied(false);
+        setExportToastStatus(null);
+        setExportToastSaved(false);
         const result = await downloadExportedFeatures(
           drawnFeaturesToExportFeatures(drawnFeatures),
           format,
           'geosurvey-drawings',
           regionalCrs
         );
-        if (result) setExportToast(result);
+        if (result) {
+          setExportToast(result);
+          if (result.savedLocation) {
+            setExportToastSaved(true);
+            setExportToastStatus(`${t.exportSavedStatus}: ${result.savedLocation}`);
+          } else if (result.triggeredAutoDownload) {
+            setExportToastStatus(t.exportStartedStatus);
+          }
+        }
       } catch (err) {
         showError(err instanceof Error ? err.message : 'Export failed.');
       }
@@ -1253,8 +1268,18 @@ export default function App() {
                 return;
               }
               setExportToastCopied(false);
+              setExportToastStatus(null);
+              setExportToastSaved(false);
               const result = await downloadExportedFeatures(exportFeatures, format, meta.name, regionalCrs);
-              if (result) setExportToast(result);
+              if (result) {
+                setExportToast(result);
+                if (result.savedLocation) {
+                  setExportToastSaved(true);
+                  setExportToastStatus(`${t.exportSavedStatus}: ${result.savedLocation}`);
+                } else if (result.triggeredAutoDownload) {
+                  setExportToastStatus(t.exportStartedStatus);
+                }
+              }
             } catch (err) {
               showError(err instanceof Error ? err.message : 'Export failed.');
             }
@@ -1976,7 +2001,7 @@ export default function App() {
             </div>
           )}
 
-          {/* Export Delivery Toast (Save File / Native Share / Copy Text — reliable on Android & Browser) */}
+          {/* Export Delivery Toast (Save File / Native Share / Copy Text — reliable on Android APK & Browser) */}
           {exportToast && (
             <div className="absolute top-14 md:top-16 inset-x-2.5 md:inset-x-auto md:end-3 z-30 md:w-80 rounded-lg md:rounded-none border border-emerald-500/50 bg-[#0B1614]/96 backdrop-blur-md px-3 py-2.5 text-xs text-emerald-100 shadow-2xl space-y-2">
               <div className="flex items-start justify-between gap-2">
@@ -1994,10 +2019,23 @@ export default function App() {
                   <div className="text-[10px] text-slate-400 font-mono ltr-nums">
                     {exportToast.featureCount} {t.featuresCount} · {(exportToast.sizeBytes / 1024).toFixed(1)} KB
                   </div>
+                  {exportToastStatus && (
+                    <div
+                      className={`mt-1 text-[10px] leading-snug ${
+                        exportToastSaved ? 'text-emerald-300' : 'text-amber-200'
+                      }`}
+                    >
+                      {exportToastStatus}
+                    </div>
+                  )}
                 </div>
                 <button
                   type="button"
-                  onClick={() => setExportToast(null)}
+                  onClick={() => {
+                    setExportToast(null);
+                    setExportToastStatus(null);
+                    setExportToastSaved(false);
+                  }}
                   className="p-0.5 text-slate-400 hover:text-white shrink-0"
                   aria-label="Close"
                 >
@@ -2005,22 +2043,62 @@ export default function App() {
                 </button>
               </div>
               <div className="flex items-center gap-1.5 pt-0.5">
-                <a
-                  href={exportToast.url}
-                  download={exportToast.filename}
-                  rel="noopener"
-                  className="flex-1 flex items-center justify-center gap-1 bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1.5 text-[11px] font-medium text-white transition-colors"
+                <button
+                  type="button"
+                  disabled={exportToastSaving}
+                  onClick={async () => {
+                    setExportToastSaving(true);
+                    try {
+                      const outcome = await saveExportedFile(exportToast);
+                      if (outcome.ok) {
+                        if (outcome.method === 'android-native' || outcome.method === 'file-picker') {
+                          setExportToastSaved(true);
+                          setExportToastStatus(
+                            `${t.exportSavedStatus}: ${outcome.location || exportToast.filename}`
+                          );
+                        } else {
+                          setExportToastSaved(true);
+                          setExportToastStatus(t.exportStartedStatus);
+                        }
+                      } else if (outcome.method === 'cancelled') {
+                        setExportToastStatus(null);
+                      } else {
+                        setExportToastSaved(false);
+                        setExportToastStatus(t.exportFailedStatus);
+                        if (outcome.error) showError(outcome.error);
+                      }
+                    } catch (err) {
+                      setExportToastSaved(false);
+                      setExportToastStatus(t.exportFailedStatus);
+                      showError(err instanceof Error ? err.message : t.exportFailedStatus);
+                    } finally {
+                      setExportToastSaving(false);
+                    }
+                  }}
+                  className="flex-1 flex items-center justify-center gap-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 px-2.5 py-1.5 text-[11px] font-medium text-white transition-colors"
                 >
-                  <Download className="w-3 h-3" />
-                  <span>{t.exportDownloadBtn}</span>
-                </a>
+                  {exportToastSaved && !exportToastSaving ? (
+                    <Check className="w-3 h-3" />
+                  ) : (
+                    <Download className="w-3 h-3" />
+                  )}
+                  <span>
+                    {exportToastSaving
+                      ? t.exportSavingBtn
+                      : exportToastSaved
+                        ? t.exportSavedBtn
+                        : t.exportDownloadBtn}
+                  </span>
+                </button>
                 {exportToast.isNativeShareSupported && (
                   <button
                     type="button"
                     onClick={async () => {
                       const status = await shareExportedFile(exportToast);
                       if (status === 'shared') {
-                        showError(t.exportSharedToast);
+                        setExportToastStatus(t.exportSharedToast);
+                      } else if (status === 'unsupported') {
+                        setExportToastStatus(t.exportFailedStatus);
                       }
                     }}
                     className="flex items-center justify-center gap-1 border border-cyan-500/50 bg-cyan-500/15 hover:bg-cyan-500/25 px-2.5 py-1.5 text-[11px] font-medium text-cyan-200"
@@ -2033,12 +2111,13 @@ export default function App() {
                   <button
                     type="button"
                     onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText(exportToast.textContent!);
+                      const ok = await copyTextSafe(exportToast.textContent!);
+                      if (ok) {
                         setExportToastCopied(true);
+                        setExportToastStatus(t.exportCopiedToast);
                         setTimeout(() => setExportToastCopied(false), 2000);
-                      } catch {
-                        // ignore clipboard failure
+                      } else {
+                        setExportToastStatus(t.exportFailedStatus);
                       }
                     }}
                     className="flex items-center justify-center gap-1 border border-slate-700 bg-slate-900 hover:bg-slate-800 px-2 py-1.5 text-[11px] text-slate-200"
