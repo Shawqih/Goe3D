@@ -13,9 +13,48 @@ import {
 } from './indexedDbStore.ts';
 import { parseDwgFile } from './dwgImportEngine.ts';
 import { resolveCadColorHex } from './cadColors.ts';
+import {
+  describeCrsEpsg,
+  detectCrsFromGeoJson,
+  detectCrsFromHeaderLines,
+  detectCrsFromPrjWkt,
+  inferCrsFromSamples,
+  type CrsDetectionResult,
+} from './crsAutoDetect.ts';
 import type { DemInspectionResult, LocalDatasetRecord } from './types.ts';
 
 export type ImportProgressCallback = (pct: number, stage: string) => void;
+
+export interface AutoCrsOptions {
+  preferredProjectedCrs?: string | null;
+  hintLonLat?: [number, number] | null;
+}
+
+/** Skip IndexedDB Blob writes above this threshold so >200MB files never stall quota checks. */
+const INDEXED_DB_MAX_BYTES = 45 * 1024 * 1024;
+
+function applyCrsMeta(record: LocalDatasetRecord, det?: CrsDetectionResult | null): void {
+  if (!det) return;
+  record.sourceCrs = det.epsg;
+  record.crsLabel = det.label;
+  record.crsMethod = det.method;
+  record.crsConfidence = det.confidence;
+  if (det.note) record.crsNote = det.note;
+}
+
+async function persistRecordIfFits(
+  record: LocalDatasetRecord,
+  blob: Blob | null,
+  originalSizeBytes: number
+): Promise<boolean> {
+  if (!blob || originalSizeBytes > INDEXED_DB_MAX_BYTES || blob.size > INDEXED_DB_MAX_BYTES) {
+    record.sessionOnly = true;
+    return false;
+  }
+  const saved = await saveClientDataset(record, blob);
+  record.sessionOnly = !saved;
+  return saved;
+}
 
 interface GeoJsonFeature {
   type: 'Feature';
@@ -108,49 +147,111 @@ function tessellateBulgeSegment(
 }
 
 /**
- * Stream a File line-by-line in fixed slices without splitting the whole file into an array in RAM.
- * Safely handles 100MB–500MB+ DXF / CSV / TXT / XYZ files on Android & desktop browsers.
+ * Stream a File as UTF-8 decoded text chunks using ReadableStream + streaming TextDecoder
+ * so multi-byte Arabic characters are NEVER split or corrupted across chunk boundaries.
+ * Falls back to `file.slice().arrayBuffer()` with streaming TextDecoder if `file.stream` is unavailable.
+ */
+async function streamFileTextChunks(
+  file: File,
+  onChunk: (text: string) => void | Promise<void>,
+  onProgress?: (pct: number) => void,
+  fallbackChunkSize = 4 * 1024 * 1024
+): Promise<void> {
+  const total = file.size || 1;
+  const decoder = new TextDecoder('utf-8');
+  let bytesRead = 0;
+  let lastProgressAt = 0;
+
+  const reportProgress = (force = false) => {
+    if (!onProgress) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (force || now - lastProgressAt > 80 || bytesRead >= total) {
+      onProgress(Math.min(100, Math.round((bytesRead / total) * 100)));
+      lastProgressAt = now;
+    }
+  };
+
+  if (typeof file.stream === 'function') {
+    const reader = file.stream().getReader();
+    let chunkCount = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          bytesRead += value.byteLength;
+          const decoded = decoder.decode(value, { stream: true });
+          if (decoded.length > 0) {
+            await onChunk(decoded);
+          }
+          chunkCount++;
+          reportProgress();
+          if (chunkCount % 6 === 0) {
+            await yieldToUi();
+          }
+        }
+      }
+      const flush = decoder.decode();
+      if (flush.length > 0) {
+        await onChunk(flush);
+      }
+      reportProgress(true);
+      return;
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  let offset = 0;
+  while (offset < total) {
+    const end = Math.min(total, offset + fallbackChunkSize);
+    const buf = await file.slice(offset, end).arrayBuffer();
+    bytesRead = end;
+    const decoded = decoder.decode(new Uint8Array(buf), { stream: end < total });
+    if (decoded.length > 0) {
+      await onChunk(decoded);
+    }
+    offset = end;
+    reportProgress(offset >= total);
+    if (offset < total) {
+      await yieldToUi();
+    }
+  }
+}
+
+/**
+ * Stream a File line-by-line in fixed slices without splitting multi-byte UTF-8 Arabic characters.
+ * Safely handles 200MB–1GB+ DXF / CSV / TXT / XYZ files on Android & desktop browsers.
  */
 async function streamFileLines(
   file: File,
   onLine: (line: string) => void,
   onProgress?: (pct: number) => void,
-  chunkSize = 6 * 1024 * 1024
+  chunkSize = 4 * 1024 * 1024
 ): Promise<void> {
-  const total = file.size || 1;
-  let offset = 0;
   let carry = '';
-  let lastProgressAt = 0;
+  await streamFileTextChunks(
+    file,
+    (chunkText) => {
+      const combined = carry + chunkText;
+      let start = 0;
 
-  while (offset < total) {
-    const end = Math.min(total, offset + chunkSize);
-    const chunkText = await file.slice(offset, end).text();
-    const combined = carry + chunkText;
-    let start = 0;
-
-    while (true) {
-      const nl = combined.indexOf('\n', start);
-      if (nl === -1) break;
-      let line = combined.slice(start, nl);
-      if (line.length > 0 && line.charCodeAt(line.length - 1) === 13) {
-        line = line.slice(0, -1);
+      while (true) {
+        const nl = combined.indexOf('\n', start);
+        if (nl === -1) break;
+        let line = combined.slice(start, nl);
+        if (line.length > 0 && line.charCodeAt(line.length - 1) === 13) {
+          line = line.slice(0, -1);
+        }
+        onLine(line);
+        start = nl + 1;
       }
-      onLine(line);
-      start = nl + 1;
-    }
 
-    carry = combined.slice(start);
-    offset = end;
-
-    const now = performance.now();
-    if (onProgress && (now - lastProgressAt > 80 || offset >= total)) {
-      onProgress(Math.min(100, Math.round((offset / total) * 100)));
-      lastProgressAt = now;
-    }
-    if (offset < total) {
-      await yieldToUi();
-    }
-  }
+      carry = combined.slice(start);
+    },
+    onProgress,
+    chunkSize
+  );
 
   if (carry.length > 0) {
     const tail = carry.endsWith('\r') ? carry.slice(0, -1) : carry;
@@ -159,19 +260,28 @@ async function streamFileLines(
 }
 
 /**
- * Zero-copy streaming AutoCAD DXF parser capable of handling 50MB–300MB+ CAD files offline.
+ * Zero-copy streaming AutoCAD DXF parser capable of handling 50MB–500MB+ CAD files offline
+ * with automatic CRS detection and incremental memory reclamation.
  */
 export async function parseDxfFileStreaming(
   file: File,
   requestedCrs: string,
-  onProgress?: ImportProgressCallback
-): Promise<{ geojson: GeoJsonFeatureCollection; usedCrs: string; featureCount: number }> {
+  onProgress?: ImportProgressCallback,
+  crsOptions?: AutoCrsOptions
+): Promise<{
+  geojson: GeoJsonFeatureCollection;
+  usedCrs: string;
+  featureCount: number;
+  crsDetection: CrsDetectionResult;
+}> {
   const layerStyles = new Map<string, { aci?: number; rgb?: number }>();
   const rawFeatures: Array<{
     type: 'Point' | 'LineString' | 'Polygon';
     coords: Array<[number, number, number]>;
     props: Record<string, string | number | boolean | null>;
-  }> = [];
+  } | null> = [];
+  const sampleCoords: Array<[number, number]> = [];
+  const headerHints: string[] = [];
 
   const parseAci = (val: string): number => {
     const n = parseInt(val, 10);
@@ -237,11 +347,16 @@ export async function parseDxfFileStreaming(
   const arcSegs = file.size > 40 * 1024 * 1024 ? 16 : 28;
   const bulgeSteps = file.size > 40 * 1024 * 1024 ? 5 : 8;
 
+  let inHeader = false;
+  let curHeaderVar = '';
   const trackCoord = (x: number, y: number) => {
     const ax = Math.abs(x);
     const ay = Math.abs(y);
     if (ax > maxAbsCoord) maxAbsCoord = ax;
     if (ay > maxAbsCoord) maxAbsCoord = ay;
+    if (Number.isFinite(x) && Number.isFinite(y) && sampleCoords.length < 240) {
+      sampleCoords.push([x, y]);
+    }
   };
 
   const resetEntity = (nextType: string) => {
@@ -376,8 +491,10 @@ export async function parseDxfFileStreaming(
     if (waitingForSectionName) {
       waitingForSectionName = false;
       if (code === 2) {
+        inHeader = value === 'HEADER';
         inTables = value === 'TABLES';
         inEntities = value === 'ENTITIES';
+        curHeaderVar = '';
         return;
       }
     }
@@ -410,10 +527,25 @@ export async function parseDxfFileStreaming(
       }
       flushEntity();
       curType = '';
+      inHeader = false;
+      curHeaderVar = '';
       inTables = false;
       inLayerTableRecord = false;
       currentTableLayer = '';
       inEntities = false;
+      return;
+    }
+
+    if (inHeader) {
+      if (code === 9) {
+        curHeaderVar = value;
+      } else if ((code === 1 || code === 2 || code === 3) && headerHints.length < 30) {
+        if (/EPSG|UTM|DLTM|QND|MERCATOR|WGS|RED.?BELT|PROJ|CRS|ZONE/i.test(value + ' ' + curHeaderVar)) {
+          headerHints.push(`${curHeaderVar}: ${value}`);
+        }
+      } else if (code === 999 && headerHints.length < 30) {
+        headerHints.push(value);
+      }
       return;
     }
 
@@ -438,7 +570,12 @@ export async function parseDxfFileStreaming(
       return;
     }
 
-    if (!inEntities) return;
+    if (!inEntities) {
+      if (code === 999 && headerHints.length < 30) {
+        headerHints.push(value);
+      }
+      return;
+    }
 
     if (code === 0) {
       if (value === 'VERTEX' && polyActive) {
@@ -590,18 +727,39 @@ export async function parseDxfFileStreaming(
   );
   flushEntity();
 
-  let usedCrs =
-    requestedCrs && requestedCrs !== 'auto' ? ensureClientEpsg(requestedCrs) : 'EPSG:4326';
-  if (!requestedCrs || requestedCrs === 'auto') {
-    if (maxAbsCoord > 180) usedCrs = 'EPSG:3857';
+  let crsDetection: CrsDetectionResult;
+  if (requestedCrs && requestedCrs !== 'auto') {
+    const manualEpsg = ensureClientEpsg(requestedCrs);
+    crsDetection = {
+      epsg: manualEpsg,
+      label: describeCrsEpsg(manualEpsg),
+      method: 'manual',
+      confidence: 'high',
+    };
+  } else {
+    const fromHeader = detectCrsFromHeaderLines(headerHints, 'dxf-header');
+    crsDetection =
+      fromHeader ||
+      inferCrsFromSamples(
+        sampleCoords.length > 0 ? sampleCoords : [[maxAbsCoord, maxAbsCoord]],
+        {
+          method: 'auto-heuristic',
+          preferredProjectedCrs: crsOptions?.preferredProjectedCrs,
+          hintLonLat: crsOptions?.hintLonLat,
+        }
+      );
   }
 
+  const usedCrs = crsDetection.epsg;
   const project = createProjector(usedCrs, 'EPSG:4326');
   const features: GeoJsonFeature[] = [];
   const totalRaw = rawFeatures.length;
 
   for (let i = 0; i < totalRaw; i++) {
     const rf = rawFeatures[i];
+    // Free raw entity immediately so GC reclaims memory while projecting >200MB DXFs
+    rawFeatures[i] = null;
+    if (!rf) continue;
     const projected: number[][] = [];
     let valid = true;
     for (let k = 0; k < rf.coords.length; k++) {
@@ -635,7 +793,7 @@ export async function parseDxfFileStreaming(
       });
     }
 
-    if (i > 0 && i % 20000 === 0) {
+    if (i > 0 && i % 16000 === 0) {
       onProgress?.(78 + Math.round((i / totalRaw) * 20), 'PROJ');
       await yieldToUi();
     }
@@ -646,6 +804,7 @@ export async function parseDxfFileStreaming(
     geojson: { type: 'FeatureCollection', features },
     usedCrs,
     featureCount: features.length,
+    crsDetection,
   };
 }
 
@@ -687,13 +846,20 @@ function parseWktGeometry(
 }
 
 /**
- * Streaming CSV / TXT / XYZ / WKT survey table parser supporting 50MB–300MB+ point files.
+ * Streaming CSV / TXT / XYZ / WKT survey table parser supporting 200MB–1GB+ point files
+ * with header comment & coordinate sample auto-CRS detection.
  */
 export async function parseSurveyTableFileStreaming(
   file: File,
   requestedCrs: string,
-  onProgress?: ImportProgressCallback
-): Promise<{ geojson: GeoJsonFeatureCollection; usedCrs: string; featureCount: number }> {
+  onProgress?: ImportProgressCallback,
+  crsOptions?: AutoCrsOptions
+): Promise<{
+  geojson: GeoJsonFeatureCollection;
+  usedCrs: string;
+  featureCount: number;
+  crsDetection: CrsDetectionResult;
+}> {
   let delim: string | RegExp = /\s+/;
   let headers: string[] = [];
   let wktIdx = -1;
@@ -701,10 +867,24 @@ export async function parseSurveyTableFileStreaming(
   let yIdx = -1;
   let zIdx = -1;
   let initialized = false;
-  let project: (xy: [number, number]) => [number, number] = (xy) => xy;
-  let usedCrs =
-    requestedCrs && requestedCrs !== 'auto' ? ensureClientEpsg(requestedCrs) : 'EPSG:4326';
-  let checkedAutoCrs = Boolean(requestedCrs && requestedCrs !== 'auto');
+  const headerComments: string[] = [];
+  const sampleCoords: Array<[number, number]> = [];
+  const manualRequested = Boolean(requestedCrs && requestedCrs !== 'auto');
+  const manualEpsg = manualRequested ? ensureClientEpsg(requestedCrs) : null;
+  let project: (xy: [number, number]) => [number, number] = manualEpsg
+    ? createProjector(manualEpsg, 'EPSG:4326')
+    : (xy) => xy;
+  let crsDetection: CrsDetectionResult = manualEpsg
+    ? { epsg: manualEpsg, label: describeCrsEpsg(manualEpsg), method: 'manual', confidence: 'high' }
+    : { epsg: 'EPSG:4326', label: 'WGS84 Geographic', method: 'auto-heuristic', confidence: 'low' };
+  let resolvedAuto = manualRequested;
+  const pendingRows: Array<{
+    props: Record<string, string | number | boolean | null>;
+    wkt?: string;
+    x?: number;
+    y?: number;
+    z?: number;
+  }> = [];
 
   const splitRow = (line: string) =>
     typeof delim === 'string'
@@ -713,11 +893,52 @@ export async function parseSurveyTableFileStreaming(
 
   const features: GeoJsonFeature[] = [];
 
+  const flushPendingRows = () => {
+    const fromHeader = detectCrsFromHeaderLines(headerComments, 'header-comment');
+    crsDetection =
+      fromHeader ||
+      inferCrsFromSamples(sampleCoords, {
+        method: 'auto-heuristic',
+        preferredProjectedCrs: crsOptions?.preferredProjectedCrs,
+        hintLonLat: crsOptions?.hintLonLat,
+      });
+    project = createProjector(crsDetection.epsg, 'EPSG:4326');
+    resolvedAuto = true;
+
+    for (let i = 0; i < pendingRows.length; i++) {
+      const r = pendingRows[i];
+      if (r.wkt) {
+        const geom = parseWktGeometry(r.wkt, project);
+        if (geom) features.push({ type: 'Feature', properties: r.props, geometry: geom });
+      } else if (r.x !== undefined && r.y !== undefined) {
+        const [lon, lat] = project([r.x, r.y]);
+        if (Number.isFinite(lon) && Number.isFinite(lat) && lon >= -180 && lon <= 180 && lat >= -90 && lat <= 90) {
+          const z = r.z ?? 0;
+          features.push({
+            type: 'Feature',
+            properties: r.props,
+            geometry: {
+              type: 'Point',
+              coordinates: Number.isFinite(z) && z !== 0 ? [lon, lat, z] : [lon, lat],
+            },
+          });
+        }
+      }
+    }
+    pendingRows.length = 0;
+  };
+
   await streamFileLines(
     file,
     (rawLine) => {
       const line = rawLine.trim();
       if (!line) return;
+
+      // Capture comment / metadata lines (# EPSG:3997, ; CRS=UTM38N, etc.) before tabular data starts
+      if (!initialized && (line.startsWith('#') || line.startsWith('//') || line.startsWith(';'))) {
+        if (headerComments.length < 30) headerComments.push(line);
+        return;
+      }
 
       if (!initialized) {
         delim = line.includes('\t') ? '\t' : line.includes(';') ? ';' : line.includes(',') ? ',' : /\s+/;
@@ -728,6 +949,7 @@ export async function parseSurveyTableFileStreaming(
         headers = looksLikeHeader
           ? firstCols.map((h) => h.toLowerCase())
           : firstCols.map((_, idx) => (idx === 0 ? 'x' : idx === 1 ? 'y' : idx === 2 ? 'z' : `col_${idx}`));
+        if (looksLikeHeader) headerComments.push(line);
         wktIdx = headers.findIndex((h) => ['wkt', 'geom', 'geometry'].includes(h));
         xIdx = headers.findIndex((h) =>
           ['lon', 'lng', 'longitude', 'x', 'easting', 'east', 'e'].includes(h)
@@ -738,25 +960,13 @@ export async function parseSurveyTableFileStreaming(
         zIdx = headers.findIndex((h) =>
           ['z', 'elev', 'elevation', 'height', 'h', 'alt', 'altitude'].includes(h)
         );
-        project = createProjector(usedCrs, 'EPSG:4326');
         initialized = true;
         if (looksLikeHeader) return;
       }
 
       const cols = splitRow(line);
-
-      if (!checkedAutoCrs && xIdx >= 0 && yIdx >= 0) {
-        const xv = Math.abs(parseFloat(cols[xIdx]));
-        const yv = Math.abs(parseFloat(cols[yIdx]));
-        if (Number.isFinite(xv) && Number.isFinite(yv) && (xv > 180 || yv > 90)) {
-          usedCrs = 'EPSG:3857';
-          project = createProjector(usedCrs, 'EPSG:4326');
-        }
-        checkedAutoCrs = true;
-      }
-
-      // Avoid storing bloated property dictionaries when importing huge >35k point clouds
-      const compactProps = features.length > 35000;
+      const totalSeen = features.length + pendingRows.length;
+      const compactProps = totalSeen > 35000;
       const props: Record<string, string | number | boolean | null> = {};
       if (!compactProps) {
         for (let c = 0; c < headers.length; c++) {
@@ -770,7 +980,15 @@ export async function parseSurveyTableFileStreaming(
       }
 
       if (wktIdx >= 0 && cols[wktIdx]) {
-        const geom = parseWktGeometry(cols[wktIdx], project);
+        const wktStr = cols[wktIdx];
+        if (!resolvedAuto) {
+          const numMatch = wktStr.match(/\(\s*([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)/);
+          if (numMatch) sampleCoords.push([Number(numMatch[1]), Number(numMatch[2])]);
+          pendingRows.push({ props, wkt: wktStr });
+          if (pendingRows.length >= 200) flushPendingRows();
+          return;
+        }
+        const geom = parseWktGeometry(wktStr, project);
         if (geom) features.push({ type: 'Feature', properties: props, geometry: geom });
         return;
       }
@@ -780,6 +998,14 @@ export async function parseSurveyTableFileStreaming(
         const y = parseFloat(cols[yIdx]);
         const z = zIdx >= 0 ? parseFloat(cols[zIdx]) : 0;
         if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+
+        if (!resolvedAuto) {
+          if (sampleCoords.length < 200) sampleCoords.push([x, y]);
+          pendingRows.push({ props, x, y, z });
+          if (pendingRows.length >= 200) flushPendingRows();
+          return;
+        }
+
         const [lon, lat] = project([x, y]);
         if (!Number.isFinite(lon) || !Number.isFinite(lat) || lon < -180 || lon > 180 || lat < -90 || lat > 90) {
           return;
@@ -798,11 +1024,19 @@ export async function parseSurveyTableFileStreaming(
     4 * 1024 * 1024
   );
 
+  if (!resolvedAuto && pendingRows.length > 0) {
+    flushPendingRows();
+  } else if (!resolvedAuto) {
+    const fromHeader = detectCrsFromHeaderLines(headerComments, 'header-comment');
+    if (fromHeader) crsDetection = fromHeader;
+  }
+
   onProgress?.(100, 'DONE');
   return {
     geojson: { type: 'FeatureCollection', features },
-    usedCrs,
+    usedCrs: crsDetection.epsg,
     featureCount: features.length,
+    crsDetection,
   };
 }
 
@@ -890,6 +1124,300 @@ export function parseGpxTextToGeoJson(gpxText: string): GeoJsonFeatureCollection
   }
 
   return { type: 'FeatureCollection', features };
+}
+
+/**
+ * Streaming GPX XML parser supporting 200MB+ GPS track logs without loading the full text into RAM.
+ */
+export async function parseGpxFileStreaming(
+  file: File,
+  onProgress?: ImportProgressCallback
+): Promise<GeoJsonFeatureCollection> {
+  const features: GeoJsonFeature[] = [];
+  let buffer = '';
+
+  const drainTags = (tag: 'wpt' | 'trk' | 'rte') => {
+    const closeTag = `</${tag}>`;
+    const openRe = new RegExp(`<${tag}\\b`, 'i');
+    while (true) {
+      const m = openRe.exec(buffer);
+      if (!m) break;
+      const start = m.index;
+      const lowerBuf = buffer.toLowerCase();
+      const closeIdx = lowerBuf.indexOf(closeTag, start);
+      if (closeIdx === -1) break;
+      const end = closeIdx + closeTag.length;
+      const snippet = buffer.slice(start, end);
+      const parsed = parseGpxTextToGeoJson(snippet);
+      for (const f of parsed.features) features.push(f);
+      buffer = buffer.slice(0, start) + buffer.slice(end);
+    }
+  };
+
+  await streamFileTextChunks(
+    file,
+    (chunk) => {
+      buffer += chunk;
+      if (buffer.length > 256 * 1024 || /<\/(?:wpt|trk|rte)>/i.test(chunk)) {
+        drainTags('wpt');
+        drainTags('trk');
+        drainTags('rte');
+      }
+    },
+    (pct) => onProgress?.(pct, 'GPX'),
+    4 * 1024 * 1024
+  );
+
+  drainTags('wpt');
+  drainTags('trk');
+  drainTags('rte');
+
+  onProgress?.(100, 'DONE');
+  return { type: 'FeatureCollection', features };
+}
+
+function compactFeatureProps(raw: unknown): Record<string, string | number | boolean | null> {
+  if (!raw || typeof raw !== 'object') return {};
+  const src = raw as Record<string, unknown>;
+  const lean: Record<string, string | number | boolean | null> = {};
+  for (const k of [
+    'name',
+    'label',
+    'layer',
+    'LAYER',
+    'folder',
+    'stroke',
+    'color',
+    'fill',
+    'marker-color',
+    'elevation',
+  ]) {
+    const v = src[k];
+    if (v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+      lean[k] = v;
+    }
+  }
+  return lean;
+}
+
+function extractFirstCoordPair(geom: { type?: string; coordinates?: unknown } | undefined): [number, number] | null {
+  if (!geom || geom.coordinates === undefined) return null;
+  let cur: unknown = geom.coordinates;
+  for (let d = 0; d < 5; d++) {
+    if (Array.isArray(cur) && cur.length >= 2 && typeof cur[0] === 'number' && typeof cur[1] === 'number') {
+      return [cur[0], cur[1]];
+    }
+    if (Array.isArray(cur) && cur.length > 0) cur = cur[0];
+    else break;
+  }
+  return null;
+}
+
+function reprojectGeometryInPlace(
+  geom: { type: string; coordinates: unknown },
+  project: (xy: [number, number]) => [number, number]
+): void {
+  const mapCoords = (node: unknown): unknown => {
+    if (!Array.isArray(node)) return node;
+    if (node.length >= 2 && typeof node[0] === 'number' && typeof node[1] === 'number') {
+      const [lon, lat] = project([node[0], node[1]]);
+      return node.length >= 3 ? [lon, lat, node[2]] : [lon, lat];
+    }
+    return node.map(mapCoords);
+  };
+  geom.coordinates = mapCoords(geom.coordinates);
+}
+
+/**
+ * True streaming GeoJSON FeatureCollection parser capable of reading >200MB–1GB+ files
+ * without ever calling `file.text()` or `JSON.parse()` on the whole file.
+ */
+export async function parseGeoJsonFileStreaming(
+  file: File,
+  requestedCrs: string,
+  onProgress?: ImportProgressCallback,
+  crsOptions?: AutoCrsOptions
+): Promise<{
+  geojson: GeoJsonFeatureCollection;
+  usedCrs: string;
+  featureCount: number;
+  crsDetection: CrsDetectionResult;
+}> {
+  const features: GeoJsonFeature[] = [];
+  const sampleCoords: Array<[number, number]> = [];
+  let headerSample = '';
+  let state: 'seek_features' | 'seek_array' | 'in_array' = 'seek_features';
+  let tail = '';
+  let inFeature = false;
+  let braceDepth = 0;
+  let inString = false;
+  let escaped = false;
+  let featureChunks: string[] = [];
+  let parsedCount = 0;
+
+  const consumeFeatureJson = (rawJson: string) => {
+    try {
+      const obj = JSON.parse(rawJson) as {
+        type?: string;
+        properties?: Record<string, unknown>;
+        geometry?: { type: string; coordinates: unknown };
+      };
+      if (!obj || !obj.geometry || typeof obj.geometry.type !== 'string') return;
+      if (sampleCoords.length < 240) {
+        const pt = extractFirstCoordPair(obj.geometry);
+        if (pt) sampleCoords.push(pt);
+      }
+      const props =
+        parsedCount >= 30000
+          ? compactFeatureProps(obj.properties)
+          : ((obj.properties || {}) as Record<string, string | number | boolean | null>);
+      features.push({
+        type: 'Feature',
+        properties: props,
+        geometry: obj.geometry,
+      });
+      parsedCount++;
+    } catch {
+      // Skip malformed individual feature object without aborting the huge stream
+    }
+  };
+
+  await streamFileTextChunks(
+    file,
+    async (chunk) => {
+      if (headerSample.length < 4096) {
+        headerSample += chunk.slice(0, 4096 - headerSample.length);
+      }
+
+      let i = 0;
+      if (state !== 'in_array') {
+        const combined = tail + chunk;
+        tail = '';
+        if (state === 'seek_features') {
+          const idx = combined.indexOf('"features"');
+          if (idx === -1) {
+            tail = combined.slice(Math.max(0, combined.length - 32));
+            return;
+          }
+          state = 'seek_array';
+          const bracket = combined.indexOf('[', idx + 10);
+          if (bracket === -1) {
+            tail = combined.slice(idx);
+            return;
+          }
+          state = 'in_array';
+          i = bracket + 1;
+          chunk = combined;
+        } else {
+          const bracket = combined.indexOf('[');
+          if (bracket === -1) {
+            tail = combined.slice(Math.max(0, combined.length - 16));
+            return;
+          }
+          state = 'in_array';
+          i = bracket + 1;
+          chunk = combined;
+        }
+      }
+
+      const len = chunk.length;
+      let startSlice = inFeature ? i : -1;
+
+      for (; i < len; i++) {
+        const ch = chunk.charCodeAt(i);
+        if (!inFeature) {
+          if (ch === 123 /* '{' */) {
+            inFeature = true;
+            braceDepth = 1;
+            inString = false;
+            escaped = false;
+            startSlice = i;
+          } else if (ch === 93 /* ']' */) {
+            state = 'seek_features';
+            break;
+          }
+          continue;
+        }
+
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === 92 /* '\\' */) {
+            escaped = true;
+          } else if (ch === 34 /* '"' */) {
+            inString = false;
+          }
+        } else {
+          if (ch === 34 /* '"' */) {
+            inString = true;
+          } else if (ch === 123 /* '{' */) {
+            braceDepth++;
+          } else if (ch === 125 /* '}' */) {
+            braceDepth--;
+            if (braceDepth === 0) {
+              const part = chunk.slice(startSlice, i + 1);
+              if (featureChunks.length > 0) {
+                featureChunks.push(part);
+                consumeFeatureJson(featureChunks.join(''));
+                featureChunks = [];
+              } else {
+                consumeFeatureJson(part);
+              }
+              inFeature = false;
+              startSlice = -1;
+              if (parsedCount > 0 && parsedCount % 4000 === 0) {
+                await yieldToUi();
+              }
+            }
+          }
+        }
+      }
+
+      if (inFeature && startSlice >= 0 && startSlice < len) {
+        featureChunks.push(chunk.slice(startSlice));
+      }
+    },
+    (pct) => onProgress?.(Math.round(pct * 0.85), 'GEOJSON'),
+    4 * 1024 * 1024
+  );
+
+  let crsDetection: CrsDetectionResult;
+  if (requestedCrs && requestedCrs !== 'auto') {
+    const manualEpsg = ensureClientEpsg(requestedCrs);
+    crsDetection = {
+      epsg: manualEpsg,
+      label: describeCrsEpsg(manualEpsg),
+      method: 'manual',
+      confidence: 'high',
+    };
+  } else {
+    crsDetection =
+      detectCrsFromGeoJson(headerSample) ||
+      inferCrsFromSamples(sampleCoords, {
+        method: 'auto-heuristic',
+        preferredProjectedCrs: crsOptions?.preferredProjectedCrs,
+        hintLonLat: crsOptions?.hintLonLat,
+      });
+  }
+
+  if (crsDetection.epsg !== 'EPSG:4326') {
+    const project = createProjector(crsDetection.epsg, 'EPSG:4326');
+    for (let k = 0; k < features.length; k++) {
+      reprojectGeometryInPlace(features[k].geometry, project);
+      if (k > 0 && k % 12000 === 0) {
+        onProgress?.(85 + Math.round((k / features.length) * 14), 'PROJ');
+        await yieldToUi();
+      }
+    }
+  }
+
+  onProgress?.(100, 'DONE');
+  return {
+    geojson: { type: 'FeatureCollection', features },
+    usedCrs: crsDetection.epsg,
+    featureCount: features.length,
+    crsDetection,
+  };
 }
 
 /**
@@ -1068,7 +1596,7 @@ export async function convertGeoTiffBlobToOverlay(
 
 /**
  * Import ANY supported map, CAD, GIS, imagery, or 3D file 100% locally in Android APK or Browser.
- * Handles >50MB files via streaming parsers, Blob range reading, and direct ObjectURLs.
+ * Handles >200MB files via UTF-8 streaming parsers, Blob range reading, IndexedDB bypass, and auto-CRS detection.
  */
 export async function importDatasetLocally(
   file: File,
@@ -1077,6 +1605,8 @@ export async function importDatasetLocally(
     attribution?: string;
     license?: string;
     sourceCrs?: string;
+    preferredProjectedCrs?: string | null;
+    hintLonLat?: [number, number] | null;
     onProgress?: ImportProgressCallback;
   }
 ): Promise<LocalDatasetRecord> {
@@ -1086,14 +1616,19 @@ export async function importDatasetLocally(
   const attribution = options.attribution?.trim() || 'Local User Dataset';
   const license = options.license?.trim() || 'User Provided';
   const sourceCrs = (options.sourceCrs || 'auto').trim();
+  const crsOpts: AutoCrsOptions = {
+    preferredProjectedCrs: options.preferredProjectedCrs,
+    hintLonLat: options.hintLonLat,
+  };
   const datasetId = `${sanitizeLocalId(baseName)}-${Date.now().toString(36)}`;
   const onProgress = options.onProgress;
 
   if (ext === '.dwg') {
-    const { geojson, usedCrs, featureCount, dwgVersion } = await parseDwgFile(
+    const { geojson, usedCrs, featureCount, dwgVersion, crsDetection } = await parseDwgFile(
       file,
       sourceCrs,
-      onProgress
+      onProgress,
+      crsOpts
     );
     const serializedBlob =
       file.size <= 35 * 1024 * 1024 && featureCount <= 120000
@@ -1117,22 +1652,23 @@ export async function importDatasetLocally(
       isClientLocal: true,
       featureCount,
     };
-    const saved = await saveClientDataset(record, serializedBlob);
-    record.sessionOnly = !saved;
+    applyCrsMeta(record, crsDetection);
+    await persistRecordIfFits(record, serializedBlob, file.size);
     return record;
   }
 
   if (ext === '.dxf') {
-    const { geojson, usedCrs, featureCount } = await parseDxfFileStreaming(
+    const { geojson, usedCrs, featureCount, crsDetection } = await parseDxfFileStreaming(
       file,
       sourceCrs,
-      onProgress
+      onProgress,
+      crsOpts
     );
     if (featureCount === 0) {
       throw new Error('No valid geographic entities found in DXF for the selected CRS.');
     }
     const serializedBlob =
-      file.size <= 35 * 1024 * 1024
+      file.size <= 35 * 1024 * 1024 && featureCount <= 120000
         ? new Blob([JSON.stringify(geojson)], { type: 'application/geo+json' })
         : null;
     const url = serializedBlob ? URL.createObjectURL(serializedBlob) : `session://${datasetId}`;
@@ -1153,21 +1689,26 @@ export async function importDatasetLocally(
       isClientLocal: true,
       featureCount,
     };
-    const saved = await saveClientDataset(record, serializedBlob);
-    record.sessionOnly = !saved;
+    applyCrsMeta(record, crsDetection);
+    await persistRecordIfFits(record, serializedBlob, file.size);
     return record;
   }
 
   if (ext === '.gpx') {
-    onProgress?.(20, 'GPX');
-    const text = await file.text();
-    const geojson = parseGpxTextToGeoJson(text);
+    onProgress?.(10, 'GPX');
+    const geojson =
+      file.size > 20 * 1024 * 1024
+        ? await parseGpxFileStreaming(file, onProgress)
+        : parseGpxTextToGeoJson(await file.text());
     if (geojson.features.length === 0) {
       throw new Error('No waypoints, tracks, or routes found in GPX file.');
     }
-    const blob = new Blob([JSON.stringify(geojson)], { type: 'application/geo+json' });
-    const url = URL.createObjectURL(blob);
-    registerSessionObjectUrl(datasetId, url);
+    const blob =
+      file.size <= INDEXED_DB_MAX_BYTES && geojson.features.length <= 120000
+        ? new Blob([JSON.stringify(geojson)], { type: 'application/geo+json' })
+        : null;
+    const url = blob ? URL.createObjectURL(blob) : `session://${datasetId}`;
+    if (blob) registerSessionObjectUrl(datasetId, url);
     registerSessionParsedData(datasetId, geojson);
     onProgress?.(100, 'DONE');
 
@@ -1181,26 +1722,29 @@ export async function importDatasetLocally(
       license,
       url,
       sourceCrs: 'EPSG:4326',
+      crsLabel: 'WGS84 Geographic',
+      crsMethod: 'auto-heuristic',
+      crsConfidence: 'high',
       createdAt: new Date().toISOString(),
       isClientLocal: true,
       featureCount: geojson.features.length,
     };
-    const saved = await saveClientDataset(record, blob);
-    record.sessionOnly = !saved;
+    await persistRecordIfFits(record, blob, file.size);
     return record;
   }
 
   if (ext === '.csv' || ext === '.txt' || ext === '.xyz' || ext === '.wkt') {
-    const { geojson, usedCrs, featureCount } = await parseSurveyTableFileStreaming(
+    const { geojson, usedCrs, featureCount, crsDetection } = await parseSurveyTableFileStreaming(
       file,
       sourceCrs,
-      onProgress
+      onProgress,
+      crsOpts
     );
     if (featureCount === 0) {
       throw new Error('No valid coordinates or WKT geometries found in file.');
     }
     const blob =
-      featureCount <= 80000
+      file.size <= INDEXED_DB_MAX_BYTES && featureCount <= 80000
         ? new Blob([JSON.stringify(geojson)], { type: 'application/geo+json' })
         : null;
     const url = blob ? URL.createObjectURL(blob) : `session://${datasetId}`;
@@ -1221,8 +1765,8 @@ export async function importDatasetLocally(
       isClientLocal: true,
       featureCount,
     };
-    const saved = await saveClientDataset(record, blob);
-    record.sessionOnly = !saved;
+    applyCrsMeta(record, crsDetection);
+    await persistRecordIfFits(record, blob, file.size);
     return record;
   }
 
@@ -1244,16 +1788,83 @@ export async function importDatasetLocally(
       url: overlay.url,
       bounds: overlay.bounds,
       sourceCrs: overlay.sourceCrs,
+      crsLabel: describeCrsEpsg(overlay.sourceCrs),
+      crsMethod: 'geotiff-geokey',
+      crsConfidence: 'high',
       createdAt: new Date().toISOString(),
       isClientLocal: true,
     };
-    const saved = await saveClientDataset(record, overlay.blob);
-    record.sessionOnly = !saved;
+    await persistRecordIfFits(record, overlay.blob, overlay.blob.size);
     return record;
   }
 
   if (ext === '.geojson' || ext === '.json') {
+    // True streaming parser for >25MB GeoJSON files (prevents OOM crashes on >200MB files)
+    if (ext === '.geojson' && file.size > 25 * 1024 * 1024) {
+      const { geojson, usedCrs, featureCount, crsDetection } = await parseGeoJsonFileStreaming(
+        file,
+        sourceCrs,
+        onProgress,
+        crsOpts
+      );
+      if (featureCount === 0) {
+        throw new Error('No valid GeoJSON features found in streamed file.');
+      }
+      const url = `session://${datasetId}`;
+      registerSessionParsedData(datasetId, geojson);
+
+      const record: LocalDatasetRecord = {
+        id: datasetId,
+        category: 'vectors',
+        name: baseName,
+        format: 'GeoJSON',
+        fileSizeBytes: file.size,
+        attribution,
+        license,
+        url,
+        sourceCrs: usedCrs,
+        createdAt: new Date().toISOString(),
+        isClientLocal: true,
+        featureCount,
+        sessionOnly: true,
+      };
+      applyCrsMeta(record, crsDetection);
+      return record;
+    }
+
     onProgress?.(15, 'GEOJSON');
+    // For huge .json files check if it's a GeoJSON FeatureCollection before calling JSON.parse
+    if (file.size > 25 * 1024 * 1024) {
+      const head = await file.slice(0, 2048).text();
+      if (head.includes('"FeatureCollection"') || head.includes('"features"')) {
+        const { geojson, usedCrs, featureCount, crsDetection } = await parseGeoJsonFileStreaming(
+          file,
+          sourceCrs,
+          onProgress,
+          crsOpts
+        );
+        const url = `session://${datasetId}`;
+        registerSessionParsedData(datasetId, geojson);
+        const record: LocalDatasetRecord = {
+          id: datasetId,
+          category: 'vectors',
+          name: baseName,
+          format: 'GeoJSON',
+          fileSizeBytes: file.size,
+          attribution,
+          license,
+          url,
+          sourceCrs: usedCrs,
+          createdAt: new Date().toISOString(),
+          isClientLocal: true,
+          featureCount,
+          sessionOnly: true,
+        };
+        applyCrsMeta(record, crsDetection);
+        return record;
+      }
+    }
+
     const text = await file.text();
     await yieldToUi();
     const parsed = JSON.parse(text) as Record<string, unknown>;
@@ -1274,26 +1885,56 @@ export async function importDatasetLocally(
         createdAt: new Date().toISOString(),
         isClientLocal: true,
       };
-      const saved = await saveClientDataset(record, file);
-      record.sessionOnly = !saved;
+      await persistRecordIfFits(record, file, file.size);
       return record;
     }
 
     const rawFeats = Array.isArray((parsed as { features?: unknown[] }).features)
-      ? ((parsed as { features: Array<{ properties?: Record<string, unknown>; geometry?: unknown }> }).features)
+      ? ((parsed as { features: Array<{ properties?: Record<string, unknown>; geometry?: { type: string; coordinates: unknown } }> }).features)
       : undefined;
+
+    let crsDetection: CrsDetectionResult;
+    if (sourceCrs && sourceCrs !== 'auto') {
+      const manualEpsg = ensureClientEpsg(sourceCrs);
+      crsDetection = {
+        epsg: manualEpsg,
+        label: describeCrsEpsg(manualEpsg),
+        method: 'manual',
+        confidence: 'high',
+      };
+    } else {
+      const samples: Array<[number, number]> = [];
+      if (rawFeats) {
+        for (let i = 0; i < rawFeats.length && samples.length < 240; i++) {
+          const pt = extractFirstCoordPair(rawFeats[i]?.geometry);
+          if (pt) samples.push(pt);
+        }
+      }
+      crsDetection =
+        detectCrsFromGeoJson(parsed) ||
+        inferCrsFromSamples(samples, {
+          method: 'auto-heuristic',
+          preferredProjectedCrs: crsOpts.preferredProjectedCrs,
+          hintLonLat: crsOpts.hintLonLat,
+        });
+    }
+
+    if (rawFeats && crsDetection.epsg !== 'EPSG:4326') {
+      onProgress?.(55, 'PROJ');
+      const project = createProjector(crsDetection.epsg, 'EPSG:4326');
+      for (let i = 0; i < rawFeats.length; i++) {
+        if (rawFeats[i]?.geometry) {
+          reprojectGeometryInPlace(rawFeats[i].geometry!, project);
+        }
+        if (i > 0 && i % 15000 === 0) await yieldToUi();
+      }
+    }
+
     // Strip bloated secondary attributes on huge GeoJSONs (>40k features) to keep mobile RAM lean
     if (rawFeats && rawFeats.length > 40000) {
-      onProgress?.(70, 'COMPACT');
+      onProgress?.(75, 'COMPACT');
       for (let i = 0; i < rawFeats.length; i++) {
-        const p = rawFeats[i]?.properties;
-        if (p && typeof p === 'object') {
-          const lean: Record<string, unknown> = {};
-          for (const k of ['name', 'label', 'layer', 'LAYER', 'folder', 'stroke', 'color', 'fill', 'marker-color', 'elevation']) {
-            if (p[k] !== undefined) lean[k] = p[k];
-          }
-          rawFeats[i].properties = lean;
-        }
+        rawFeats[i].properties = compactFeatureProps(rawFeats[i]?.properties);
         if (i > 0 && i % 25000 === 0) await yieldToUi();
       }
     }
@@ -1315,8 +1956,8 @@ export async function importDatasetLocally(
       isClientLocal: true,
       featureCount: count,
     };
-    const saved = await saveClientDataset(record, file);
-    record.sessionOnly = !saved;
+    applyCrsMeta(record, crsDetection);
+    await persistRecordIfFits(record, file, file.size);
     return record;
   }
 
@@ -1334,11 +1975,14 @@ export async function importDatasetLocally(
       attribution,
       license,
       url,
+      sourceCrs: 'EPSG:4326',
+      crsLabel: 'WGS84 Geographic',
+      crsMethod: 'auto-heuristic',
+      crsConfidence: 'high',
       createdAt: new Date().toISOString(),
       isClientLocal: true,
     };
-    const saved = await saveClientDataset(record, file);
-    record.sessionOnly = !saved;
+    await persistRecordIfFits(record, file, file.size);
     return record;
   }
 
@@ -1359,8 +2003,7 @@ export async function importDatasetLocally(
       createdAt: new Date().toISOString(),
       isClientLocal: true,
     };
-    const saved = await saveClientDataset(record, file);
-    record.sessionOnly = !saved;
+    await persistRecordIfFits(record, file, file.size);
     return record;
   }
 
@@ -1371,6 +2014,16 @@ export async function importDatasetLocally(
 
     const hasShp = filenames.some((n) => n.toLowerCase().endsWith('.shp'));
     if (hasShp) {
+      let prjDetection: CrsDetectionResult | null = null;
+      const prjName = filenames.find((n) => n.toLowerCase().endsWith('.prj'));
+      if (prjName) {
+        try {
+          const prjText = await zip.files[prjName].async('text');
+          prjDetection = detectCrsFromPrjWkt(prjText);
+        } catch {
+          prjDetection = null;
+        }
+      }
       const url = URL.createObjectURL(file);
       registerSessionObjectUrl(datasetId, url);
       onProgress?.(100, 'DONE');
@@ -1386,8 +2039,16 @@ export async function importDatasetLocally(
         createdAt: new Date().toISOString(),
         isClientLocal: true,
       };
-      const saved = await saveClientDataset(record, file);
-      record.sessionOnly = !saved;
+      applyCrsMeta(
+        record,
+        prjDetection || {
+          epsg: sourceCrs !== 'auto' ? ensureClientEpsg(sourceCrs) : 'EPSG:4326',
+          label: sourceCrs !== 'auto' ? describeCrsEpsg(ensureClientEpsg(sourceCrs)) : 'WGS84 (No .prj found)',
+          method: sourceCrs !== 'auto' ? 'manual' : 'auto-heuristic',
+          confidence: sourceCrs !== 'auto' ? 'high' : 'low',
+        }
+      );
+      await persistRecordIfFits(record, file, file.size);
       return record;
     }
 

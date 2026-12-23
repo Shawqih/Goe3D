@@ -8,6 +8,8 @@ import type { Translations } from '../i18n/translations.ts';
 interface DrawerLocalStoreProps {
   t: Translations;
   datasets: LocalDatasetRecord[];
+  preferredProjectedCrs?: string | null;
+  getHintLonLat?: () => [number, number] | null;
   onUploaded: (record: LocalDatasetRecord) => void;
   onLoadDataset: (record: LocalDatasetRecord) => void;
   onDeleteDataset: (record: LocalDatasetRecord) => void;
@@ -39,6 +41,8 @@ function formatBytes(bytes: number): string {
 export function DrawerLocalStore({
   t,
   datasets,
+  preferredProjectedCrs,
+  getHintLonLat,
   onUploaded,
   onLoadDataset,
   onDeleteDataset,
@@ -53,6 +57,46 @@ export function DrawerLocalStore({
   const [progressPct, setProgressPct] = useState(0);
   const [progressStage, setProgressStage] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [lastDetectedCrs, setLastDetectedCrs] = useState<{
+    name: string;
+    epsg: string;
+    label?: string;
+    method?: string;
+    confidence?: string;
+  } | null>(null);
+
+  const methodTag = (method?: string) => {
+    switch (method) {
+      case 'prj-wkt':
+        return 'PRJ';
+      case 'geojson-crs':
+        return 'GeoJSON';
+      case 'geotiff-geokey':
+        return 'GeoKey';
+      case 'header-comment':
+        return 'Header';
+      case 'dxf-header':
+        return 'DXF';
+      case 'dwg-header':
+        return 'DWG';
+      case 'manual':
+        return 'Manual';
+      default:
+        return 'Auto';
+    }
+  };
+
+  const confidenceColor = (confidence?: string) => {
+    if (confidence === 'high') return 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300';
+    if (confidence === 'medium') return 'border-amber-500/40 bg-amber-500/10 text-amber-300';
+    return 'border-rose-500/40 bg-rose-500/10 text-rose-300';
+  };
+
+  const confidenceLabel = (confidence?: string) => {
+    if (confidence === 'high') return t.crsConfidenceHigh;
+    if (confidence === 'medium') return t.crsConfidenceMedium;
+    return t.crsConfidenceLow;
+  };
 
   const uploadToServer = async (file: File, resolvedCrs: string) => {
     const form = new FormData();
@@ -87,6 +131,8 @@ export function DrawerLocalStore({
         attribution: attribution.trim() || undefined,
         license: license.trim() || undefined,
         sourceCrs: resolvedCrs,
+        preferredProjectedCrs,
+        hintLonLat: getHintLonLat?.() ?? null,
         onProgress: (pct, stage) => {
           setProgressPct(pct);
           setProgressStage(stage ? `${t.localProcessingStage} (${stage})` : t.localProcessingStage);
@@ -133,6 +179,15 @@ export function DrawerLocalStore({
       }
 
       setProgressPct(100);
+      if (record.sourceCrs) {
+        setLastDetectedCrs({
+          name: record.name,
+          epsg: record.sourceCrs,
+          label: record.crsLabel,
+          method: record.crsMethod,
+          confidence: record.crsConfidence,
+        });
+      }
       onUploaded(record);
       setName('');
       setAttribution('');
@@ -191,7 +246,7 @@ export function DrawerLocalStore({
             >
               {CRS_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
-                  {opt.value === 'auto' ? t.crsAutoDetect : opt.label}
+                  {opt.value === 'auto' ? t.crsAutoOptionLabel : opt.label}
                 </option>
               ))}
             </select>
@@ -243,6 +298,24 @@ export function DrawerLocalStore({
           <div className="text-[10px] font-mono text-slate-500 text-center ltr-nums">
             .DWG · .DXF · .SHP(.ZIP) · .GEOJSON · .KML/.KMZ · .GPX · .CSV/.WKT · .TIF · .GLB · 3DTILES
           </div>
+          <div className="text-[10px] text-cyan-400/80 text-center">{t.hugeFileStreamingHint}</div>
+
+          {lastDetectedCrs && (
+            <div className="border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1.5 text-[11px] flex items-center justify-between gap-2">
+              <div className="min-w-0 truncate text-slate-200">
+                <span className="text-slate-400">{t.crsDetectedLabel}: </span>
+                <span className="font-mono text-cyan-300 ltr-nums">{lastDetectedCrs.epsg}</span>
+                {lastDetectedCrs.label ? (
+                  <span className="text-slate-400 ms-1">({lastDetectedCrs.label})</span>
+                ) : null}
+              </div>
+              <span
+                className={`shrink-0 border px-1.5 py-0.5 text-[9px] font-mono ${confidenceColor(lastDetectedCrs.confidence)}`}
+              >
+                {methodTag(lastDetectedCrs.method)} · {confidenceLabel(lastDetectedCrs.confidence)}
+              </span>
+            </div>
+          )}
 
           {errorMsg && (
             <div className="border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-200">
@@ -278,9 +351,27 @@ export function DrawerLocalStore({
                     <div className="text-xs font-medium text-slate-100 truncate">{ds.name}</div>
                     <div className="text-[11px] font-mono tabular-nums text-slate-500 truncate ltr-nums">
                       {ds.format} · {formatBytes(ds.fileSizeBytes)}
-                      {ds.featureCount ? ` · ${ds.featureCount.toLocaleString()} feat` : ''}
-                      {ds.sourceCrs ? ` · ${ds.sourceCrs}` : ''} · {ds.license}
+                      {ds.featureCount ? ` · ${ds.featureCount.toLocaleString()} feat` : ''} · {ds.license}
                     </div>
+                    {ds.sourceCrs && (
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                        <span
+                          className={`inline-flex items-center gap-1 border px-1.5 py-0.5 text-[10px] font-mono ltr-nums ${confidenceColor(ds.crsConfidence)}`}
+                          title={ds.crsNote || ds.crsLabel || ds.sourceCrs}
+                        >
+                          <span>{ds.sourceCrs}</span>
+                          <span className="opacity-75">· {methodTag(ds.crsMethod)}</span>
+                          {ds.crsConfidence ? (
+                            <span className="opacity-90">· {confidenceLabel(ds.crsConfidence)}</span>
+                          ) : null}
+                        </span>
+                        {ds.crsLabel && (
+                          <span className="text-[10px] text-slate-400 truncate max-w-[160px]">
+                            {ds.crsLabel}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <button
                     type="button"

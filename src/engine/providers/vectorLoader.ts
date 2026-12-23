@@ -233,16 +233,19 @@ function resolveGroundElevCached(
   cache: Map<string, number>,
   lon: number,
   lat: number,
-  rawZ: number
+  rawZ: number,
+  coarse = false
 ): number {
   const localHit = sampleRegisteredDemElevation(lon, lat);
   if (localHit) return localHit.elevation;
-  const key = `${Math.round(lon * 10000)}:${Math.round(lat * 10000)}`;
+  const quant = coarse ? 2000 : 10000;
+  const key = `${Math.round(lon * quant)}:${Math.round(lat * quant)}`;
   const hit = cache.get(key);
   if (hit !== undefined) return hit;
   const h = viewer.scene.globe.getHeight(Cartographic.fromDegrees(lon, lat));
   const resolved = Number.isFinite(h) ? (h as number) : Number.isFinite(rawZ) ? rawZ : 0;
-  if (cache.size < 25000) cache.set(key, resolved);
+  const limit = coarse ? 20000 : 25000;
+  if (cache.size < limit) cache.set(key, resolved);
   return resolved;
 }
 
@@ -321,7 +324,8 @@ async function mountHugeGeoJsonAsPrimitives(
     else subLayerMeta.set(name, { count: 1, color: hex, originalColor: hex });
   };
 
-  const CHUNK_SIZE = 5000;
+  const isVeryHuge = features.length > 80000;
+  const CHUNK_SIZE = isVeryHuge ? 4000 : 5000;
   for (let i = 0; i < features.length; i++) {
     if (i > 0 && i % CHUNK_SIZE === 0) {
       await yieldToUiFast();
@@ -339,10 +343,10 @@ async function mountHugeGeoJsonAsPrimitives(
       updateSubBounds(subLayerBounds, subLayer, c[0], c[1]);
       const hex = parseStrokeHex(f.properties, '#F59E0B');
       const col = toColor(hex, defaultPointColor);
-      const elev = resolveGroundElevCached(viewer, elevCache, c[0], c[1], Number(c[2]) || 0);
+      const elev = resolveGroundElevCached(viewer, elevCache, c[0], c[1], Number(c[2]) || 0, isVeryHuge);
       const prim = points.add({
         position: Cartesian3.fromDegrees(c[0], c[1], elev + 0.5),
-        pixelSize: 5,
+        pixelSize: isVeryHuge ? 4 : 5,
         color: col,
         disableDepthTestDistance: 50000,
       });
@@ -359,7 +363,7 @@ async function mountHugeGeoJsonAsPrimitives(
         if (!Array.isArray(pt) || pt.length < 2) continue;
         updateBounds(bounds, pt[0], pt[1]);
         updateSubBounds(subLayerBounds, subLayer, pt[0], pt[1]);
-        const elev = resolveGroundElevCached(viewer, elevCache, pt[0], pt[1], Number(pt[2]) || 0);
+        const elev = resolveGroundElevCached(viewer, elevCache, pt[0], pt[1], Number(pt[2]) || 0, isVeryHuge);
         flat.push(pt[0], pt[1], elev + 0.8);
       }
       if (flat.length >= 6) {
@@ -386,7 +390,7 @@ async function mountHugeGeoJsonAsPrimitives(
         if (!Array.isArray(pt) || pt.length < 2) continue;
         updateBounds(bounds, pt[0], pt[1]);
         updateSubBounds(subLayerBounds, subLayer, pt[0], pt[1]);
-        const elev = resolveGroundElevCached(viewer, elevCache, pt[0], pt[1], Number(pt[2]) || 0);
+        const elev = resolveGroundElevCached(viewer, elevCache, pt[0], pt[1], Number(pt[2]) || 0, isVeryHuge);
         flat.push(pt[0], pt[1], elev + 0.8);
       }
       if (flat.length >= 9) {

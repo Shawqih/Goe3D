@@ -1,7 +1,18 @@
 import { createProjector, ensureClientEpsg } from './clientProjRegistry.ts';
 import { resolveCadColorHex } from './cadColors.ts';
+import {
+  describeCrsEpsg,
+  detectCrsFromHeaderLines,
+  inferCrsFromSamples,
+  type CrsDetectionResult,
+} from './crsAutoDetect.ts';
 
 export type DwgProgressCallback = (pct: number, stage: string) => void;
+
+export interface DwgParseOptions {
+  preferredProjectedCrs?: string | null;
+  hintLonLat?: [number, number] | null;
+}
 
 export interface DwgGeoJsonFeature {
   type: 'Feature';
@@ -23,6 +34,7 @@ export interface DwgParseResult {
   featureCount: number;
   dwgVersion: string;
   layerCount: number;
+  crsDetection: CrsDetectionResult;
 }
 
 const DWG_VERSION_LABELS: Record<string, string> = {
@@ -389,7 +401,8 @@ async function getLibreDwgInstance(): Promise<{ instance: LibreDwgLike; dwgFileT
 export async function parseDwgBuffer(
   arrayBuffer: ArrayBuffer,
   requestedCrs: string,
-  onProgress?: DwgProgressCallback
+  onProgress?: DwgProgressCallback,
+  options?: DwgParseOptions
 ): Promise<DwgParseResult> {
   const headerInfo = detectDwgHeaderVersion(arrayBuffer);
   if (!headerInfo) {
@@ -414,6 +427,14 @@ export async function parseDwgBuffer(
     }
     onProgress?.(45, 'CONVERT');
     db = instance.convert(dwgPtr);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/memory|alloc|oob|out of bounds|aborted|rangeerror/i.test(msg)) {
+      throw new Error(
+        `DWG file (${(arrayBuffer.byteLength / (1024 * 1024)).toFixed(1)} MB) exceeded device WebAssembly memory limit. Export it as DXF or split into smaller zones for >200 MB drawings.`
+      );
+    }
+    throw err;
   } finally {
     if (dwgPtr) {
       instance.dwg_free(dwgPtr);
@@ -461,7 +482,8 @@ export async function parseDwgBuffer(
   const splineSamples = isHuge ? 16 : 28;
   const maxFeatures = 250000;
 
-  const rawFeatures: RawCadFeature[] = [];
+  const rawFeatures: Array<RawCadFeature | null> = [];
+  const sampleCoords: Array<[number, number]> = [];
   let maxAbsCoord = 0;
 
   const trackAndPush = (
@@ -482,6 +504,9 @@ export async function parseDwgBuffer(
       const ay = Math.abs(y);
       if (ax > maxAbsCoord) maxAbsCoord = ax;
       if (ay > maxAbsCoord) maxAbsCoord = ay;
+      if (i === 0 && sampleCoords.length < 240) {
+        sampleCoords.push([x, y]);
+      }
       coords.push([x, y, z]);
     }
     const finalCoords = type === 'Polygon' ? ensureClosedRing(coords) : coords;
@@ -911,18 +936,48 @@ export async function parseDwgBuffer(
     );
   }
 
-  let usedCrs =
-    requestedCrs && requestedCrs !== 'auto' ? ensureClientEpsg(requestedCrs) : 'EPSG:4326';
-  if (!requestedCrs || requestedCrs === 'auto') {
-    if (maxAbsCoord > 180) usedCrs = 'EPSG:3857';
+  let crsDetection: CrsDetectionResult;
+  if (requestedCrs && requestedCrs !== 'auto') {
+    const manualEpsg = ensureClientEpsg(requestedCrs);
+    crsDetection = {
+      epsg: manualEpsg,
+      label: describeCrsEpsg(manualEpsg),
+      method: 'manual',
+      confidence: 'high',
+    };
+  } else {
+    const headerHints: string[] = [];
+    if (db.header && typeof db.header === 'object') {
+      for (const [k, v] of Object.entries(db.header)) {
+        if (typeof v === 'string' && v.trim() && /crs|epsg|proj|coord|zone|datum|utm/i.test(k + ' ' + v)) {
+          headerHints.push(`${k}: ${v}`);
+        }
+      }
+      const extMin = asPoint3((db.header as Record<string, unknown>).EXTMIN);
+      const extMax = asPoint3((db.header as Record<string, unknown>).EXTMAX);
+      if (extMin) sampleCoords.push([extMin.x, extMin.y]);
+      if (extMax) sampleCoords.push([extMax.x, extMax.y]);
+    }
+    const fromHeader = detectCrsFromHeaderLines(headerHints, 'dwg-header');
+    crsDetection =
+      fromHeader ||
+      inferCrsFromSamples(sampleCoords, {
+        method: 'auto-heuristic',
+        preferredProjectedCrs: options?.preferredProjectedCrs,
+        hintLonLat: options?.hintLonLat,
+      });
   }
 
+  const usedCrs = crsDetection.epsg;
   const project = createProjector(usedCrs, 'EPSG:4326');
   const features: DwgGeoJsonFeature[] = [];
   const totalRaw = rawFeatures.length;
 
   for (let i = 0; i < totalRaw; i++) {
     const rf = rawFeatures[i];
+    // Free reference immediately so GC can reclaim CAD geometry while building projected GeoJSON
+    rawFeatures[i] = null;
+    if (!rf) continue;
     const projected: number[][] = [];
     let valid = true;
     for (let k = 0; k < rf.coords.length; k++) {
@@ -963,7 +1018,7 @@ export async function parseDwgBuffer(
       });
     }
 
-    if (i > 0 && i % 20000 === 0) {
+    if (i > 0 && i % 16000 === 0) {
       onProgress?.(75 + Math.round((i / totalRaw) * 23), 'PROJ');
       await yieldToUi();
     }
@@ -982,6 +1037,7 @@ export async function parseDwgBuffer(
     featureCount: features.length,
     dwgVersion: headerInfo.label,
     layerCount: layerMap.size,
+    crsDetection,
   };
 }
 
@@ -991,9 +1047,15 @@ export async function parseDwgBuffer(
 export async function parseDwgFile(
   file: File,
   requestedCrs: string,
-  onProgress?: DwgProgressCallback
+  onProgress?: DwgProgressCallback,
+  options?: DwgParseOptions
 ): Promise<DwgParseResult> {
+  if (file.size > 220 * 1024 * 1024) {
+    throw new Error(
+      `DWG file (${(file.size / (1024 * 1024)).toFixed(0)} MB) exceeds mobile WebAssembly binary limit (~220 MB). Save as ASCII .dxf for unlimited streaming import (>200 MB–1 GB).`
+    );
+  }
   onProgress?.(4, 'READ');
   const buffer = await file.arrayBuffer();
-  return parseDwgBuffer(buffer, requestedCrs, onProgress);
+  return parseDwgBuffer(buffer, requestedCrs, onProgress, options);
 }

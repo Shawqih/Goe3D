@@ -428,6 +428,25 @@ export function exportFeaturesToKml(features: ExportFeature[], docTitle = 'GeoSu
   return lines.join('\n');
 }
 
+/**
+ * Package KML inside a DEFLATE-compressed KMZ archive (`doc.kml`) supporting Arabic UTF-8 names,
+ * ground clamping, layer folders, and CAD TrueColors.
+ */
+export async function exportFeaturesToKmz(
+  features: ExportFeature[],
+  docTitle = 'GeoSurvey Export'
+): Promise<Blob> {
+  const kmlContent = exportFeaturesToKml(features, docTitle);
+  const zip = new JSZip();
+  zip.file('doc.kml', kmlContent);
+  return zip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/vnd.google-earth.kmz',
+    compression: 'DEFLATE',
+    compressionOptions: { level: 6 },
+  });
+}
+
 export function exportFeaturesToGpx(features: ExportFeature[], docTitle = 'GeoSurvey Export'): string {
   const lines: string[] = [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -1047,6 +1066,10 @@ export async function downloadExportedFeatures(
     mimeType = 'application/vnd.google-earth.kml+xml;charset=utf-8';
     textContent = exportFeaturesToKml(features, baseName);
     blob = new Blob([textContent], { type: mimeType });
+  } else if (format === 'kmz') {
+    filename = `${prefix}.kmz`;
+    mimeType = 'application/vnd.google-earth.kmz';
+    blob = await exportFeaturesToKmz(features, baseName);
   } else if (format === 'gpx') {
     filename = `${prefix}.gpx`;
     mimeType = 'application/gpx+xml;charset=utf-8';

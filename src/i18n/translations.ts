@@ -280,6 +280,14 @@ export interface Translations {
   maxZoomSelector: string;
   overzoomHint: string;
   copyCoordsShort: string;
+  // KMZ export & Auto-CRS detection
+  exportKmz: string;
+  crsDetectedLabel: string;
+  crsConfidenceHigh: string;
+  crsConfidenceMedium: string;
+  crsConfidenceLow: string;
+  crsAutoOptionLabel: string;
+  hugeFileStreamingHint: string;
 }
 
 const EN: Translations = {
@@ -551,6 +559,13 @@ const EN: Translations = {
   maxZoomSelector: 'Tile Max Z',
   overzoomHint: 'Smooth overzoom to Z22',
   copyCoordsShort: 'Copy Coords',
+  exportKmz: 'KMZ',
+  crsDetectedLabel: 'Auto CRS',
+  crsConfidenceHigh: 'High',
+  crsConfidenceMedium: 'Medium',
+  crsConfidenceLow: 'Verify',
+  crsAutoOptionLabel: 'Auto-Detect (.prj / GeoJSON / GeoKeys / UTM)',
+  hugeFileStreamingHint: 'Streaming engine active (>200 MB supported)',
 };
 
 const AR: Translations = {
@@ -822,6 +837,13 @@ const AR: Translations = {
   maxZoomSelector: 'أقصى Z للبلاطات',
   overzoomHint: 'تكبير فائق حتى Z22',
   copyCoordsShort: 'نسخ الإحداثيات',
+  exportKmz: 'KMZ',
+  crsDetectedLabel: 'الإسقاط المكتشف',
+  crsConfidenceHigh: 'دقة عالية',
+  crsConfidenceMedium: 'متوسط',
+  crsConfidenceLow: 'تحقق',
+  crsAutoOptionLabel: 'تعرف تلقائي (.prj / GeoJSON / GeoKeys / UTM)',
+  hugeFileStreamingHint: 'محرك البث المباشر مفعّل (يدعم ملفات >200 ميجابايت)',
 };
 
 export const TRANSLATIONS: Record<Locale, Translations> = {

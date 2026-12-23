@@ -83,6 +83,10 @@ export interface LocalDatasetRecord {
   url: string;
   bounds?: [number, number, number, number];
   sourceCrs?: string;
+  crsLabel?: string;
+  crsMethod?: string;
+  crsConfidence?: 'high' | 'medium' | 'low';
+  crsNote?: string;
   createdAt: string;
   isClientLocal?: boolean;
   featureCount?: number;
@@ -121,6 +125,7 @@ export type ExportFormatId =
   | 'geojson'
   | 'dxf'
   | 'kml'
+  | 'kmz'
   | 'gpx'
   | 'shapefile'
   | 'wkt'

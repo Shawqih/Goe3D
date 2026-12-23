@@ -20,13 +20,51 @@ const STATIC_DEFS: Record<string, string> = {
   'EPSG:20439': '+proj=utm +zone=39 +ellps=intl +towgs84=-143,-236,7,0,0,0,0 +units=m +no_defs +type=crs',
   'EPSG:28191': '+proj=cass +lat_0=31.7340969444444 +lon_0=35.2120805555556 +x_0=170251.555 +y_0=126867.909 +a=6378300.789 +b=6356566.435 +towgs84=-275.722,94.7824,340.894,-8.001,-4.42,-11.821,1 +units=m +no_defs +type=crs',
   'EPSG:26191': '+proj=lcc +lat_1=33.3 +lat_0=33.3 +lon_0=-5.4 +k_0=0.999625769 +x_0=500000 +y_0=300000 +ellps=clrk80ign +towgs84=31,146,47,0,0,0,0 +units=m +no_defs +type=crs',
+  // Additional GCC / MENA & international surveying CRS
+  'EPSG:20436': '+proj=utm +zone=36 +ellps=intl +towgs84=-143,-236,7,0,0,0,0 +units=m +no_defs +type=crs',
+  'EPSG:22991': '+proj=tmerc +lat_0=30 +lon_0=27 +k=1 +x_0=700000 +y_0=200000 +ellps=helmert +towgs84=-146.21,112.63,4.05,0,0,0,0 +units=m +no_defs +type=crs',
+  'EPSG:2932': '+proj=tmerc +lat_0=24.45 +lon_0=51.2166666666667 +k=0.99999 +x_0=200000 +y_0=300000 +ellps=intl +towgs84=-119.4248,-303.65872,-11.00061,1.164298,0.174458,1.096259,3.657065 +units=m +no_defs +type=crs',
+  'EPSG:3440': '+proj=utm +zone=40 +ellps=WGS84 +datum=WGS84 +units=m +no_defs +type=crs',
+  'EPSG:3040': '+proj=utm +zone=40 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs +type=crs',
+  'EPSG:31983': '+proj=utm +zone=23 +south +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs +type=crs',
+  'EPSG:32640': '+proj=utm +zone=40 +datum=WGS84 +units=m +no_defs +type=crs',
+  'EPSG:32641': '+proj=utm +zone=41 +datum=WGS84 +units=m +no_defs +type=crs',
+  'EPSG:32635': '+proj=utm +zone=35 +datum=WGS84 +units=m +no_defs +type=crs',
+  'EPSG:32634': '+proj=utm +zone=34 +datum=WGS84 +units=m +no_defs +type=crs',
+  'EPSG:32633': '+proj=utm +zone=33 +datum=WGS84 +units=m +no_defs +type=crs',
+  'EPSG:32632': '+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs +type=crs',
+  'EPSG:32631': '+proj=utm +zone=31 +datum=WGS84 +units=m +no_defs +type=crs',
+  'EPSG:32630': '+proj=utm +zone=30 +datum=WGS84 +units=m +no_defs +type=crs',
+  'EPSG:3857': '+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs +type=crs',
+  'EPSG:4326': '+proj=longlat +datum=WGS84 +no_defs +type=crs',
 };
 
 for (const [code, def] of Object.entries(STATIC_DEFS)) {
   proj4.defs(code, def);
 }
 
+export function registerCustomProjDef(key: string, proj4Def: string): string {
+  const cleanKey = key.trim();
+  if (!cleanKey || !proj4Def.trim()) return 'EPSG:4326';
+  proj4.defs(cleanKey, proj4Def.trim());
+  return cleanKey;
+}
+
+export function isRegisteredCrs(code: string): boolean {
+  return Boolean(code && proj4.defs(code));
+}
+
 export function ensureClientEpsg(epsgInput: number | string): string {
+  if (typeof epsgInput === 'string') {
+    const trimmed = epsgInput.trim();
+    if (trimmed && proj4.defs(trimmed)) {
+      return trimmed;
+    }
+    if (trimmed.toUpperCase() === 'CRS84' || trimmed.toUpperCase() === 'OGC:CRS84') {
+      return 'EPSG:4326';
+    }
+  }
+
   const numeric =
     typeof epsgInput === 'number'
       ? epsgInput

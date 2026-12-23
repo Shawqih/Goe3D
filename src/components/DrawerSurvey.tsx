@@ -572,12 +572,13 @@ export function DrawerSurvey({
                     </button>
                   )}
                 </div>
-                <div className="grid grid-cols-4 gap-1">
+                <div className="grid grid-cols-3 gap-1">
                   {(
                     [
                       { id: 'geojson', label: t.exportGeoJson, color: 'text-cyan-400' },
                       { id: 'dxf', label: t.exportDxf, color: 'text-amber-400' },
                       { id: 'kml', label: t.exportKml, color: 'text-sky-400' },
+                      { id: 'kmz', label: t.exportKmz, color: 'text-teal-400' },
                       { id: 'gpx', label: t.exportGpx, color: 'text-lime-400' },
                       { id: 'shapefile', label: t.exportShp, color: 'text-indigo-400' },
                       { id: 'wkt', label: t.exportWkt, color: 'text-fuchsia-400' },

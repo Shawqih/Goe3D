@@ -1450,6 +1450,14 @@ export default function App() {
         <DrawerLocalStore
           t={t}
           datasets={localDatasets}
+          preferredProjectedCrs={regionalCrs}
+          getHintLonLat={() => {
+            const carto = viewerRef.current?.camera.positionCartographic;
+            if (!carto) return null;
+            const lon = CesiumMath.toDegrees(carto.longitude);
+            const lat = CesiumMath.toDegrees(carto.latitude);
+            return Number.isFinite(lon) && Number.isFinite(lat) ? [lon, lat] : null;
+          }}
           onUploaded={async (rec) => {
             if (rec.isClientLocal) {
               sessionDatasetsRef.current = [

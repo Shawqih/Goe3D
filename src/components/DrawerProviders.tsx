@@ -144,6 +144,7 @@ export function DrawerProviders({
     { id: 'geojson', label: t.exportGeoJson, color: 'text-cyan-400' },
     { id: 'dxf', label: t.exportDxf, color: 'text-amber-400' },
     { id: 'kml', label: t.exportKml, color: 'text-sky-400' },
+    { id: 'kmz', label: t.exportKmz, color: 'text-teal-400' },
     { id: 'gpx', label: t.exportGpx, color: 'text-lime-400' },
     { id: 'shapefile', label: t.exportShp, color: 'text-indigo-400' },
     { id: 'wkt', label: t.exportWkt, color: 'text-fuchsia-400' },
@@ -984,7 +985,7 @@ export function DrawerProviders({
                       {v.canExport && (
                         <div className="pt-2 border-t border-slate-800/70 space-y-1.5">
                           <div className="text-[11px] font-medium text-slate-200">{t.exportLayerTitle}</div>
-                          <div className="grid grid-cols-4 gap-1">
+                          <div className="grid grid-cols-3 gap-1">
                             {exportFormatButtons.map((btn) => {
                               const busy = exportingKey === `${v.id}:${btn.id}`;
                               return (
