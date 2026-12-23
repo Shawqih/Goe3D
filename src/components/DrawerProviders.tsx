@@ -19,6 +19,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { QUICK_LAYER_SWATCHES, normalizeCssColorHex } from '../engine/cadColors.ts';
+import { isValidImageryUrl, normalizeTileUrl } from '../engine/providers/imageryRegistry.ts';
 import type {
   Active3DTilesLayer,
   ActiveVectorLayer,
@@ -34,6 +35,7 @@ interface DrawerProvidersProps {
   activeImageryId: string;
   onSelectImagery: (id: string) => void;
   onAddImagery: (config: ImageryProviderConfig) => void;
+  onRemoveImagery?: (id: string) => void;
   onChangeImageryMaxZoom?: (id: string, maxZoom: number) => void;
   terrainList: TerrainProviderConfig[];
   activeTerrainId: string;
@@ -75,6 +77,7 @@ export function DrawerProviders({
   activeImageryId,
   onSelectImagery,
   onAddImagery,
+  onRemoveImagery,
   onChangeImageryMaxZoom,
   terrainList,
   activeTerrainId,
@@ -116,6 +119,7 @@ export function DrawerProviders({
   const [imgWmsLayer, setImgWmsLayer] = useState('');
   const [imgAttr, setImgAttr] = useState('');
   const [imgMaxZoom, setImgMaxZoom] = useState<number>(22);
+  const [imgUrlError, setImgUrlError] = useState<string | null>(null);
 
   const [showAddTerrain, setShowAddTerrain] = useState(false);
   const [terName, setTerName] = useState('');
@@ -154,16 +158,30 @@ export function DrawerProviders({
 
   const handleAddImagerySubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!imgName.trim() || !imgUrl.trim()) return;
+    const trimmedName = imgName.trim();
+    const normalized = normalizeTileUrl(imgUrl, imgKind);
+    if (!trimmedName || !normalized) return;
+    if (!isValidImageryUrl(normalized)) {
+      setImgUrlError('URL must start with https:// or http://');
+      return;
+    }
+    if (imgKind === 'xyz' && !normalized.includes('{z}')) {
+      setImgUrlError('XYZ URL must include {z}/{x}/{y} or end with /MapServer');
+      return;
+    }
+    setImgUrlError(null);
     onAddImagery({
       id: `custom-img-${Date.now().toString(36)}`,
-      name: imgName.trim(),
+      name: trimmedName,
       kind: imgKind,
-      url: imgUrl.trim(),
+      category: 'custom',
+      url: normalized,
+      subdomains: normalized.includes('{s}') ? ['a', 'b', 'c'] : undefined,
       layers: imgKind === 'wms' ? imgWmsLayer.trim() || '0' : undefined,
       attribution: imgAttr.trim() || 'Custom Imagery Provider',
       license: 'Provider License',
       maximumLevel: imgMaxZoom,
+      nativeMaxLevel: imgMaxZoom,
     });
     setImgName('');
     setImgUrl('');
@@ -213,6 +231,18 @@ export function DrawerProviders({
         <div className="divide-y divide-slate-800/80 border border-slate-800 bg-[#0D1219]">
           {imageryList.map((item) => {
             const active = item.id === activeImageryId;
+            const nativeZ = item.nativeMaxLevel ?? item.maximumLevel;
+            const hasOverzoom = item.maximumLevel > nativeZ;
+            const catLabel =
+              item.category === 'satellite'
+                ? 'SAT'
+                : item.category === 'street'
+                  ? 'STREET'
+                  : item.category === 'topo'
+                    ? 'TOPO'
+                    : item.category === 'atlas'
+                      ? 'ATLAS'
+                      : item.kind.toUpperCase();
             return (
               <div
                 key={item.id}
@@ -220,21 +250,34 @@ export function DrawerProviders({
                   active ? 'bg-cyan-500/10 text-white' : 'hover:bg-slate-800/40 text-slate-300'
                 }`}
               >
-                <button
-                  type="button"
-                  onClick={() => onSelectImagery(item.id)}
-                  className="w-full text-start"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium truncate">{item.name}</span>
-                    <span className={`text-[11px] font-mono shrink-0 ${active ? 'text-cyan-400' : 'text-slate-500'}`}>
-                      {active ? t.activeBadge : item.kind.toUpperCase()}
-                    </span>
-                  </div>
-                  <div className="mt-1 text-[11px] text-slate-500 truncate ltr-nums">
-                    {item.license} · {t.maxZoom} {item.maximumLevel}
-                  </div>
-                </button>
+                <div className="flex items-start justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onSelectImagery(item.id)}
+                    className="flex-1 min-w-0 text-start"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium truncate">{item.name}</span>
+                      <span className={`text-[10px] font-mono shrink-0 ${active ? 'text-cyan-400' : 'text-slate-500'}`}>
+                        {active ? t.activeBadge : catLabel}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11px] text-slate-500 truncate ltr-nums">
+                      {item.license} · Z{nativeZ}
+                      {hasOverzoom ? `→Z${item.maximumLevel}` : ''}
+                    </div>
+                  </button>
+                  {!item.isBuiltin && item.kind !== 'local-xyz' && onRemoveImagery && (
+                    <button
+                      type="button"
+                      onClick={() => onRemoveImagery(item.id)}
+                      className="p-1 text-slate-500 hover:text-rose-400 shrink-0"
+                      aria-label="Remove source"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
                 {active && onChangeImageryMaxZoom && item.kind !== 'local-xyz' && (
                   <div className="mt-2 pt-2 border-t border-slate-800/70 flex items-center justify-between gap-2">
                     <span className="text-[10px] text-slate-400 truncate" title={t.overzoomHint}>
@@ -302,10 +345,16 @@ export function DrawerProviders({
               dir="ltr"
               placeholder={imgKind === 'xyz' ? 'https://host/{z}/{x}/{y}.png' : 'https://host/geoserver/wms'}
               value={imgUrl}
-              onChange={(e) => setImgUrl(e.target.value)}
+              onChange={(e) => {
+                setImgUrl(e.target.value);
+                if (imgUrlError) setImgUrlError(null);
+              }}
               className="w-full border border-slate-700 bg-[#090C10] px-2.5 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
               required
             />
+            {imgUrlError && (
+              <div className="text-[10px] text-rose-400 ltr-nums">{imgUrlError}</div>
+            )}
             {imgKind === 'wms' && (
               <input
                 type="text"

@@ -33,6 +33,11 @@ export interface ImageryProviderConfig {
   /** Highest zoom level actually served by the remote tile server; above this CesiumJS smoothly overzooms. */
   nativeMaxLevel?: number;
   subdomains?: string[];
+  /** Direct CORS-open HTTPS URL used automatically on standalone native Capacitor APK builds without Express proxy. */
+  directUrl?: string;
+  directSubdomains?: string[];
+  /** Human-friendly layer category for clear UI badges. */
+  category?: 'satellite' | 'street' | 'topo' | 'atlas' | 'custom';
   isBuiltin?: boolean;
 }
 

@@ -278,6 +278,141 @@ app.get('/api/terrain/terrarium/:z/:x/:yFile', async (req, res) => {
   }
 });
 
+// Caching proxy for open basemap tile servers (prevents browser Referer/UA blocks and adds CORS + disk cache)
+const BASEMAP_TILE_UPSTREAMS: Record<string, { ext: string; mime: string; maxZ: number; minValidBytes: number; urls: (z: string, x: string, y: string) => string[] }> = {
+  'osm-standard': {
+    ext: 'png',
+    mime: 'image/png',
+    maxZ: 19,
+    minValidBytes: 7000,
+    urls: (z, x, y) => [
+      `https://tile.openstreetmap.org/${z}/${x}/${y}.png`,
+      `https://tile.openstreetmap.de/${z}/${x}/${y}.png`,
+      `https://a.tile.openstreetmap.fr/osmfr/${z}/${x}/${y}.png`,
+    ],
+  },
+  'osm-de': {
+    ext: 'png',
+    mime: 'image/png',
+    maxZ: 18,
+    minValidBytes: 1200,
+    urls: (z, x, y) => [
+      `https://tile.openstreetmap.de/${z}/${x}/${y}.png`,
+      `https://a.tile.openstreetmap.fr/osmfr/${z}/${x}/${y}.png`,
+    ],
+  },
+  'cyclosm': {
+    ext: 'png',
+    mime: 'image/png',
+    maxZ: 19,
+    minValidBytes: 500,
+    urls: (z, x, y) => {
+      const sub = ['a', 'b', 'c'][(Number(x) + Number(y)) % 3];
+      return [
+        `https://${sub}.tile-cyclosm.openstreetmap.fr/cyclosm/${z}/${x}/${y}.png`,
+        `https://a.tile.openstreetmap.fr/osmfr/${z}/${x}/${y}.png`,
+      ];
+    },
+  },
+  'opentopomap': {
+    ext: 'png',
+    mime: 'image/png',
+    maxZ: 17,
+    minValidBytes: 500,
+    urls: (z, x, y) => {
+      const sub = ['a', 'b', 'c'][(Number(x) + Number(y)) % 3];
+      return [
+        `https://${sub}.tile.opentopomap.org/${z}/${x}/${y}.png`,
+        `https://a.tile-cyclosm.openstreetmap.fr/cyclosm/${z}/${x}/${y}.png`,
+      ];
+    },
+  },
+};
+
+const tileCacheRoot = path.resolve(GEODATA_DIRS.imagery, '.tile-cache');
+
+app.get('/api/tiles/:source/:z/:x/:yFile', async (req, res) => {
+  const source = path.basename(req.params.source);
+  const cfg = BASEMAP_TILE_UPSTREAMS[source];
+  if (!cfg) {
+    res.status(404).end();
+    return;
+  }
+
+  const z = path.basename(req.params.z);
+  const x = path.basename(req.params.x);
+  const yMatch = path.basename(req.params.yFile).match(/^(\d+)\.(png|jpg|jpeg)$/i);
+  if (!/^\d+$/.test(z) || !/^\d+$/.test(x) || !yMatch) {
+    res.status(400).end();
+    return;
+  }
+  const zNum = Number(z);
+  if (!Number.isFinite(zNum) || zNum < 0 || zNum > cfg.maxZ) {
+    res.status(404).end();
+    return;
+  }
+  const y = yMatch[1];
+  const cacheDir = path.resolve(tileCacheRoot, source, z, x);
+  const cachePath = path.resolve(cacheDir, `${y}.${cfg.ext}`);
+
+  if (!cachePath.startsWith(tileCacheRoot + path.sep)) {
+    res.status(400).end();
+    return;
+  }
+
+  if (fs.existsSync(cachePath)) {
+    res.setHeader('Content-Type', cfg.mime);
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'public, max-age=604800');
+    res.sendFile(cachePath);
+    return;
+  }
+
+  const candidates = cfg.urls(z, x, y);
+  for (let i = 0; i < candidates.length; i++) {
+    const upstreamUrl = candidates[i];
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 7000);
+      const upstream = await fetch(upstreamUrl, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'GeoSurvey-CesiumEngine/1.0 (+https://geosurvey.app)',
+          Accept: 'image/png,image/jpeg,image/*;q=0.9,*/*;q=0.5',
+          Referer: 'https://geosurvey.app/',
+        },
+      });
+      clearTimeout(timeout);
+      if (!upstream.ok) continue;
+      const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (!ctype.startsWith('image/')) continue;
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      // Guard against tiny OSM "Access blocked" placeholder PNGs (~6.6 KB) on primary URL
+      if (i === 0 && source === 'osm-standard' && buf.length < cfg.minValidBytes && buf.length > 6000 && buf.length < 7200) {
+        continue;
+      }
+      if (buf.length < 100) continue;
+
+      try {
+        fs.mkdirSync(cacheDir, { recursive: true });
+        fs.writeFileSync(cachePath, buf);
+      } catch {
+        // Ignore disk cache write errors in read-only environments
+      }
+
+      res.setHeader('Content-Type', ctype.split(';')[0] || cfg.mime);
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cache-Control', 'public, max-age=604800');
+      res.send(buf);
+      return;
+    } catch {
+      // Try next fallback upstream
+    }
+  }
+
+  res.status(502).end();
+});
+
 // Real OSM 3D Buildings via Overpass API with local disk caching
 interface OverpassElement {
   type: string;

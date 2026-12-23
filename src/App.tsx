@@ -169,7 +169,20 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('layers');
   const [projectionMode, setProjectionMode] = useState<ProjectionMode>('3D');
 
-  const [imageryList, setImageryList] = useState<ImageryProviderConfig[]>(BUILTIN_IMAGERY_PROVIDERS);
+  const [imageryList, setImageryList] = useState<ImageryProviderConfig[]>(() => {
+    try {
+      const saved = localStorage.getItem('geosurvey_custom_imagery_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return [...BUILTIN_IMAGERY_PROVIDERS, ...parsed.filter((p) => p && typeof p.id === 'string' && typeof p.url === 'string')];
+        }
+      }
+    } catch {
+      // Ignore invalid localStorage payload
+    }
+    return BUILTIN_IMAGERY_PROVIDERS;
+  });
   const [activeImageryId, setActiveImageryId] = useState<string>('esri-world-imagery');
 
   const [terrainList, setTerrainList] = useState<TerrainProviderConfig[]>(BUILTIN_TERRAIN_PROVIDERS);
@@ -665,7 +678,10 @@ export default function App() {
           license: d.license,
           maximumLevel: 19,
         }));
-      setImageryList([...BUILTIN_IMAGERY_PROVIDERS, ...localImageryProviders]);
+      setImageryList((prev) => {
+        const customProviders = prev.filter((item) => !item.isBuiltin && item.kind !== 'local-xyz');
+        return [...BUILTIN_IMAGERY_PROVIDERS, ...customProviders, ...localImageryProviders];
+      });
     } catch {
       // Non-fatal on startup
     }
@@ -1069,8 +1085,32 @@ export default function App() {
             collapseIfMobile();
           }}
           onAddImagery={(cfg) => {
-            setImageryList((prev) => [...prev, cfg]);
+            setImageryList((prev) => {
+              const next = [...prev, cfg];
+              try {
+                const custom = next.filter((item) => !item.isBuiltin && item.kind !== 'local-xyz');
+                localStorage.setItem('geosurvey_custom_imagery_v1', JSON.stringify(custom));
+              } catch {
+                // Ignore storage quota errors
+              }
+              return next;
+            });
             setActiveImageryId(cfg.id);
+          }}
+          onRemoveImagery={(id) => {
+            setImageryList((prev) => {
+              const next = prev.filter((item) => item.id !== id || item.isBuiltin);
+              try {
+                const custom = next.filter((item) => !item.isBuiltin && item.kind !== 'local-xyz');
+                localStorage.setItem('geosurvey_custom_imagery_v1', JSON.stringify(custom));
+              } catch {
+                // Ignore storage quota errors
+              }
+              return next;
+            });
+            if (activeImageryId === id) {
+              setActiveImageryId('esri-world-imagery');
+            }
           }}
           onChangeImageryMaxZoom={(id, maxZoom) => {
             setImageryList((prev) =>

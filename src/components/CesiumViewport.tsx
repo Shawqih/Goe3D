@@ -8,17 +8,18 @@ import {
   CustomDataSource,
   Ellipsoid,
   EllipsoidGeodesic,
-  GeographicProjection,
   HeightReference,
   HeadingPitchRange,
   Ion,
   JulianDate,
   Math as CesiumMath,
   PolygonHierarchy,
+  Rectangle,
   SceneMode,
   ScreenSpaceEventHandler,
   ScreenSpaceEventType,
   Viewer,
+  WebMercatorProjection,
   defined,
   type Entity,
   type ImageryLayer,
@@ -109,7 +110,7 @@ function createCesiumViewerWithFallback(container: HTMLElement): Viewer {
     infoBox: false,
     selectionIndicator: false,
     creditContainer: document.createElement('div'),
-    mapProjection: new GeographicProjection(Ellipsoid.WGS84),
+    mapProjection: new WebMercatorProjection(Ellipsoid.WGS84),
     shadows: false,
     shouldAnimate: false,
     showRenderLoopErrors: false,
@@ -189,6 +190,7 @@ export function CesiumViewport({
   const activeBasemapKeyRef = useRef<string>('');
   const fadingBasemapRef = useRef<ImageryLayer | null>(null);
   const basemapFadeRafRef = useRef<number | null>(null);
+  const basemapWaitCleanupRef = useRef<(() => void) | null>(null);
   const morphCompleteUnsubRef = useRef<(() => void) | null>(null);
   const surveyDsRef = useRef<CustomDataSource | null>(null);
   const drawDsRef = useRef<CustomDataSource | null>(null);
@@ -738,7 +740,7 @@ export function CesiumViewport({
     let lastMoveTs = 0;
 
     const emitTelemetry = (cursorLat: number | null, cursorLon: number | null, cursorElev: number | null) => {
-      if (viewer.isDestroyed()) return;
+      if (viewer.isDestroyed() || viewer.scene.mode === SceneMode.MORPHING) return;
       const camPos = viewer.camera.positionCartographic;
       const camAlt = camPos?.height || 1;
       const latRad = camPos?.latitude || 0;
@@ -1180,6 +1182,10 @@ export function CesiumViewport({
         cancelAnimationFrame(basemapFadeRafRef.current);
         basemapFadeRafRef.current = null;
       }
+      if (basemapWaitCleanupRef.current) {
+        basemapWaitCleanupRef.current();
+        basemapWaitCleanupRef.current = null;
+      }
       if (morphCompleteUnsubRef.current) {
         morphCompleteUnsubRef.current();
         morphCompleteUnsubRef.current = null;
@@ -1235,7 +1241,8 @@ export function CesiumViewport({
     });
   }, [coordinatePoint]);
 
-  // Switch Imagery Basemap smoothly at index 0 with crossfade (no black flash) while preserving draped overlays
+  // Switch Imagery Basemap smoothly at index 0: waits until tiles begin loading (no black flash),
+  // automatically falls back to direct HTTPS URL if /api/tiles proxy fails, and preserves draped GeoTIFF overlays.
   useEffect(() => {
     const viewer = viewerRef.current;
     if (!viewer || viewer.isDestroyed()) return;
@@ -1244,37 +1251,83 @@ export function CesiumViewport({
       return;
     }
 
-    try {
-      const provider = instantiateImageryProvider(activeImagery);
-      provider.errorEvent.addEventListener((err) => {
-        if (err && err.timesRetried < 2) {
-          err.retry = true;
-        }
-      });
-
+    const cleanupPending = () => {
       if (basemapFadeRafRef.current !== null) {
         cancelAnimationFrame(basemapFadeRafRef.current);
         basemapFadeRafRef.current = null;
       }
-      if (fadingBasemapRef.current && viewer.imageryLayers.contains(fadingBasemapRef.current)) {
+      if (basemapWaitCleanupRef.current) {
+        basemapWaitCleanupRef.current();
+        basemapWaitCleanupRef.current = null;
+      }
+    };
+
+    cleanupPending();
+
+    let cancelled = false;
+    const prevBase =
+      baseImageryLayerRef.current && viewer.imageryLayers.contains(baseImageryLayerRef.current)
+        ? baseImageryLayerRef.current
+        : null;
+
+    if (fadingBasemapRef.current && viewer.imageryLayers.contains(fadingBasemapRef.current)) {
+      if (fadingBasemapRef.current !== prevBase) {
         viewer.imageryLayers.remove(fadingBasemapRef.current, true);
-        fadingBasemapRef.current = null;
+      }
+      fadingBasemapRef.current = null;
+    }
+
+    const mountLayer = (preferDirect: boolean) => {
+      if (cancelled || viewer.isDestroyed()) return;
+
+      let provider;
+      try {
+        provider = instantiateImageryProvider(activeImagery, { preferDirect });
+      } catch (err) {
+        onError(err instanceof Error ? err.message : 'Failed to load imagery provider.');
+        return;
       }
 
-      const prevBase = baseImageryLayerRef.current;
-      // Place incoming layer right above previous base layer (index 1) so it fades in seamlessly without blanking the globe
+      let errorCount = 0;
+      let triedDirectFallback = preferDirect;
+      let fadeStarted = false;
+      let progressUnsub: (() => void) | null = null;
+      let fallbackTimer: number | null = null;
+
       const insertIdx = prevBase && viewer.imageryLayers.contains(prevBase) ? 1 : 0;
       const nextLayer = viewer.imageryLayers.addImageryProvider(provider, insertIdx);
       nextLayer.alpha = prevBase ? 0.01 : 1.0;
       baseImageryLayerRef.current = nextLayer;
       activeBasemapKeyRef.current = nextKey;
-
-      if (prevBase && viewer.imageryLayers.contains(prevBase)) {
+      if (prevBase) {
         fadingBasemapRef.current = prevBase;
+      }
+
+      const startCrossfade = () => {
+        if (fadeStarted || cancelled || viewer.isDestroyed() || baseImageryLayerRef.current !== nextLayer) {
+          return;
+        }
+        fadeStarted = true;
+        if (progressUnsub) {
+          progressUnsub();
+          progressUnsub = null;
+        }
+        if (fallbackTimer !== null) {
+          window.clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+        if (!prevBase || !viewer.imageryLayers.contains(prevBase)) {
+          nextLayer.alpha = 1.0;
+          if (viewer.imageryLayers.contains(nextLayer)) {
+            viewer.imageryLayers.lowerToBottom(nextLayer);
+          }
+          return;
+        }
+
         const startTs = performance.now();
-        const durationMs = 420;
+        const durationMs = 340;
         const tick = (now: number) => {
-          if (viewer.isDestroyed() || baseImageryLayerRef.current !== nextLayer) {
+          if (cancelled || viewer.isDestroyed() || baseImageryLayerRef.current !== nextLayer) {
             basemapFadeRafRef.current = null;
             return;
           }
@@ -1284,20 +1337,113 @@ export function CesiumViewport({
             basemapFadeRafRef.current = requestAnimationFrame(tick);
           } else {
             basemapFadeRafRef.current = null;
-            if (fadingBasemapRef.current && viewer.imageryLayers.contains(fadingBasemapRef.current)) {
-              viewer.imageryLayers.remove(fadingBasemapRef.current, true);
+            if (prevBase && viewer.imageryLayers.contains(prevBase)) {
+              viewer.imageryLayers.remove(prevBase, true);
             }
-            fadingBasemapRef.current = null;
+            if (fadingBasemapRef.current === prevBase) {
+              fadingBasemapRef.current = null;
+            }
             if (viewer.imageryLayers.contains(nextLayer)) {
               viewer.imageryLayers.lowerToBottom(nextLayer);
             }
           }
         };
         basemapFadeRafRef.current = requestAnimationFrame(tick);
+      };
+
+      const errUnsub = provider.errorEvent.addEventListener((err) => {
+        if (cancelled || viewer.isDestroyed()) return;
+        if (err && err.timesRetried < 1 && !triedDirectFallback && activeImagery.directUrl) {
+          // Immediately skip slow retries if proxy route itself is failing (e.g. static deploy)
+          errorCount += 1;
+        } else if (err && err.timesRetried < 2) {
+          err.retry = true;
+          return;
+        } else {
+          errorCount += 1;
+        }
+
+        if (errorCount >= 3 && !fadeStarted) {
+          if (!triedDirectFallback && activeImagery.directUrl) {
+            triedDirectFallback = true;
+            if (progressUnsub) {
+              progressUnsub();
+              progressUnsub = null;
+            }
+            if (fallbackTimer !== null) {
+              window.clearTimeout(fallbackTimer);
+              fallbackTimer = null;
+            }
+            errUnsub();
+            if (viewer.imageryLayers.contains(nextLayer)) {
+              viewer.imageryLayers.remove(nextLayer, true);
+            }
+            mountLayer(true);
+            return;
+          }
+
+          if (errorCount >= 4) {
+            // Keep previous working basemap visible so screen never blanks out
+            if (progressUnsub) {
+              progressUnsub();
+              progressUnsub = null;
+            }
+            if (fallbackTimer !== null) {
+              window.clearTimeout(fallbackTimer);
+              fallbackTimer = null;
+            }
+            if (prevBase && viewer.imageryLayers.contains(prevBase)) {
+              if (viewer.imageryLayers.contains(nextLayer)) {
+                viewer.imageryLayers.remove(nextLayer, true);
+              }
+              baseImageryLayerRef.current = prevBase;
+              fadingBasemapRef.current = null;
+            }
+            onError(`Map source unavailable: ${activeImagery.name}`);
+          }
+        }
+      });
+
+      if (prevBase) {
+        let initialQueue = -1;
+        progressUnsub = viewer.scene.globe.tileLoadProgressEvent.addEventListener((remaining) => {
+          if (initialQueue < 0 && remaining > 0) {
+            initialQueue = remaining;
+            return;
+          }
+          if (remaining === 0 || (initialQueue > 0 && remaining < initialQueue)) {
+            startCrossfade();
+          }
+        });
+        // Safety cap so fast-fail or cached providers always complete crossfade smoothly
+        fallbackTimer = window.setTimeout(() => {
+          if (errorCount < 3) {
+            startCrossfade();
+          }
+        }, 1400);
+      } else {
+        nextLayer.alpha = 1.0;
       }
-    } catch (err) {
-      onError(err instanceof Error ? err.message : 'Failed to load imagery provider.');
-    }
+
+      basemapWaitCleanupRef.current = () => {
+        errUnsub();
+        if (progressUnsub) {
+          progressUnsub();
+          progressUnsub = null;
+        }
+        if (fallbackTimer !== null) {
+          window.clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+      };
+    };
+
+    mountLayer(false);
+
+    return () => {
+      cancelled = true;
+      cleanupPending();
+    };
   }, [activeImagery, onError]);
 
   // Switch Terrain Provider dynamically (Ellipsoid, Terrarium DEM, or Local Quantized-Mesh 1.0)
@@ -1321,7 +1467,7 @@ export function CesiumViewport({
     };
   }, [activeTerrain, onError]);
 
-  // Smooth, target-preserving 3D / 2.5D (Columbus View) / 2D transitions
+  // Smooth, exact target-preserving 3D / 2.5D (Columbus View) / 2D transitions
   useEffect(() => {
     const viewer = viewerRef.current;
     if (!viewer || viewer.isDestroyed()) return;
@@ -1332,8 +1478,6 @@ export function CesiumViewport({
         : projectionMode === '2D'
           ? SceneMode.SCENE2D
           : SceneMode.COLUMBUS_VIEW;
-
-    if (viewer.scene.mode === targetSceneMode) return;
 
     if (morphCompleteUnsubRef.current) {
       morphCompleteUnsubRef.current();
@@ -1346,75 +1490,163 @@ export function CesiumViewport({
       viewer.scene.completeMorph();
     }
 
+    if (viewer.scene.mode === targetSceneMode) return;
+
     // Capture exact ground target under viewport center, distance, heading, and pitch
     const canvas = viewer.scene.canvas;
-    const centerPx = new Cartesian2(canvas.clientWidth * 0.5, canvas.clientHeight * 0.5);
-    const ray = viewer.camera.getPickRay(centerPx);
-    let centerCartesian = ray ? viewer.scene.globe.pick(ray, viewer.scene) : undefined;
-    if (!defined(centerCartesian)) {
-      centerCartesian = viewer.camera.pickEllipsoid(centerPx, Ellipsoid.WGS84);
-    }
+    const widthPx = Math.max(1, canvas.clientWidth || canvas.width || 390);
+    const heightPx = Math.max(1, canvas.clientHeight || canvas.height || 700);
+    const aspect = widthPx / heightPx;
+    const centerPx = new Cartesian2(widthPx * 0.5, heightPx * 0.5);
+
+    const prevMode = viewer.scene.mode;
+    const was2D = prevMode === SceneMode.SCENE2D;
+    const prevHeading = was2D ? 0 : viewer.camera.heading;
+    const prevPitch = viewer.camera.pitch;
 
     let focusLon = 7.7491;
     let focusLat = 46.0207;
     let focusElev = 0;
-    let focusRange = Math.max(250, viewer.camera.positionCartographic?.height || 14500);
-    const prevHeading = viewer.camera.heading;
-    const prevPitch = viewer.camera.pitch;
-    const was2D = viewer.scene.mode === SceneMode.SCENE2D;
+    let focusRange = 14500;
 
-    if (defined(centerCartesian)) {
-      const cCarto = Cartographic.fromCartesian(centerCartesian, Ellipsoid.WGS84);
-      focusLon = CesiumMath.toDegrees(cCarto.longitude);
-      focusLat = CesiumMath.toDegrees(cCarto.latitude);
-      focusElev = Number.isFinite(cCarto.height) ? cCarto.height : 0;
-      const dist = Cartesian3.distance(viewer.camera.positionWC, centerCartesian);
-      if (Number.isFinite(dist) && dist > 15) {
-        focusRange = dist;
+    // Extract accurate view rectangle span in 2D before morphing (orthographic frustum height)
+    const camCarto = viewer.camera.positionCartographic;
+    if (camCarto) {
+      focusLon = CesiumMath.toDegrees(camCarto.longitude);
+      focusLat = CesiumMath.toDegrees(camCarto.latitude);
+      if (Number.isFinite(camCarto.height) && camCarto.height > 10) {
+        focusRange = camCarto.height;
       }
-    } else if (viewer.camera.positionCartographic) {
-      focusLon = CesiumMath.toDegrees(viewer.camera.positionCartographic.longitude);
-      focusLat = CesiumMath.toDegrees(viewer.camera.positionCartographic.latitude);
     }
+
+    if (prevMode === SceneMode.SCENE3D || prevMode === SceneMode.COLUMBUS_VIEW) {
+      const ray = viewer.camera.getPickRay(centerPx);
+      let centerCartesian = ray ? viewer.scene.globe.pick(ray, viewer.scene) : undefined;
+      if (!defined(centerCartesian)) {
+        centerCartesian = viewer.camera.pickEllipsoid(centerPx, Ellipsoid.WGS84);
+      }
+      if (defined(centerCartesian)) {
+        const cCarto = Cartographic.fromCartesian(centerCartesian, Ellipsoid.WGS84);
+        focusLon = CesiumMath.toDegrees(cCarto.longitude);
+        focusLat = CesiumMath.toDegrees(cCarto.latitude);
+        focusElev = Number.isFinite(cCarto.height) ? Math.max(-500, Math.min(9000, cCarto.height)) : 0;
+        if (prevMode === SceneMode.SCENE3D) {
+          const dist = Cartesian3.distance(viewer.camera.positionWC, centerCartesian);
+          if (Number.isFinite(dist) && dist > 15 && dist < 3e7) {
+            focusRange = dist;
+          }
+        } else {
+          // Columbus View camera position is in projected flat coords; derive range cleanly from altitude & pitch
+          const sinP = Math.max(0.2, Math.abs(Math.sin(prevPitch)));
+          const alt = Math.max(50, (camCarto?.height || 14500) - focusElev);
+          focusRange = Math.max(80, Math.min(3e7, alt / sinP));
+        }
+      }
+    } else if (prevMode === SceneMode.SCENE2D) {
+      const rect = viewer.camera.computeViewRectangle(Ellipsoid.WGS84);
+      if (rect) {
+        focusLon = CesiumMath.toDegrees((rect.west + rect.east) * 0.5);
+        focusLat = CesiumMath.toDegrees((rect.south + rect.north) * 0.5);
+        const spanLatMeters = Math.max(40, Math.abs(rect.north - rect.south) * 6378137);
+        focusRange = Math.max(100, Math.min(3e7, spanLatMeters * 0.9));
+      }
+    }
+
+    // Clamp latitude safely for WebMercatorProjection (2D / Columbus View avoid pole singularities)
+    focusLat = Math.max(-82, Math.min(82, Number.isFinite(focusLat) ? focusLat : 46.0207));
+    focusLon = Number.isFinite(focusLon) ? focusLon : 7.7491;
+    focusRange = Math.max(80, Math.min(2.4e7, Number.isFinite(focusRange) ? focusRange : 14500));
 
     const desiredPitch =
       targetSceneMode === SceneMode.SCENE2D
         ? CesiumMath.toRadians(-90)
         : targetSceneMode === SceneMode.COLUMBUS_VIEW
-          ? CesiumMath.toRadians(was2D ? -42 : Math.max(-72, Math.min(-24, CesiumMath.toDegrees(prevPitch))))
-          : CesiumMath.toRadians(was2D ? -38 : Math.max(-80, Math.min(-20, CesiumMath.toDegrees(prevPitch))));
+          ? CesiumMath.toRadians(
+              was2D ? -44 : Math.max(-68, Math.min(-24, CesiumMath.toDegrees(prevPitch)))
+            )
+          : CesiumMath.toRadians(
+              was2D ? -38 : Math.max(-82, Math.min(-20, CesiumMath.toDegrees(prevPitch)))
+            );
 
     const desiredHeading = targetSceneMode === SceneMode.SCENE2D ? 0 : prevHeading;
+
+    const applyModeControls = (mode: SceneMode) => {
+      const ctrl = viewer.scene.screenSpaceCameraController;
+      if (mode === SceneMode.SCENE2D) {
+        viewer.scene.globe.depthTestAgainstTerrain = false;
+        ctrl.enableTilt = false;
+        ctrl.enableLook = false;
+      } else if (mode === SceneMode.COLUMBUS_VIEW) {
+        viewer.scene.globe.depthTestAgainstTerrain = false;
+        ctrl.enableTilt = true;
+        ctrl.enableLook = true;
+      } else {
+        viewer.scene.globe.depthTestAgainstTerrain = true;
+        ctrl.enableTilt = true;
+        ctrl.enableLook = true;
+      }
+    };
 
     const removeListener = viewer.scene.morphComplete.addEventListener(() => {
       removeListener();
       morphCompleteUnsubRef.current = null;
       if (viewer.isDestroyed()) return;
 
-      const targetWorld = Cartesian3.fromDegrees(focusLon, focusLat, focusElev);
+      applyModeControls(targetSceneMode);
+
       if (targetSceneMode === SceneMode.SCENE2D) {
+        // Compute exact bounding rectangle preserving the current viewport footprint
+        const fovy = (viewer.camera.frustum as { fovy?: number })?.fovy ?? CesiumMath.toRadians(60);
+        const halfVertMeters = Math.max(50, focusRange * Math.tan(fovy * 0.5));
+        const halfHorizMeters = Math.max(50, halfVertMeters * aspect);
+        const dLat = Math.min(75, halfVertMeters / 111320);
+        const dLon = Math.min(170, halfHorizMeters / (111320 * Math.max(0.15, Math.cos(CesiumMath.toRadians(focusLat)))));
         viewer.camera.flyTo({
-          destination: Cartesian3.fromDegrees(focusLon, focusLat, Math.max(120, focusRange)),
+          destination: Rectangle.fromDegrees(
+            Math.max(-180, focusLon - dLon),
+            Math.max(-84, focusLat - dLat),
+            Math.min(180, focusLon + dLon),
+            Math.min(84, focusLat + dLat)
+          ),
           orientation: {
             heading: 0,
             pitch: CesiumMath.toRadians(-90),
             roll: 0,
           },
-          duration: 0.35,
+          duration: 0.28,
+        });
+      } else if (targetSceneMode === SceneMode.COLUMBUS_VIEW) {
+        // CesiumJS flyToBoundingSphere ignores heading/pitch in COLUMBUS_VIEW, forcing straight-down view.
+        // Compute exact ENU offset position so 2.5D opens at a true ergonomic oblique tilt centered on target!
+        const horiz = focusRange * Math.cos(desiredPitch);
+        const vert = focusRange * Math.abs(Math.sin(desiredPitch));
+        const eastOffset = -horiz * Math.sin(desiredHeading);
+        const northOffset = -horiz * Math.cos(desiredHeading);
+        const camLat = Math.max(-84, Math.min(84, focusLat + northOffset / 111320));
+        const camLon =
+          focusLon +
+          eastOffset / (111320 * Math.max(0.15, Math.cos(CesiumMath.toRadians(focusLat))));
+        const camHeight = Math.max(40, focusElev + vert);
+        viewer.camera.flyTo({
+          destination: Cartesian3.fromDegrees(camLon, camLat, camHeight),
+          orientation: {
+            heading: desiredHeading,
+            pitch: desiredPitch,
+            roll: 0,
+          },
+          duration: 0.34,
         });
       } else {
-        viewer.camera.flyToBoundingSphere(
-          new BoundingSphere(targetWorld, Math.max(15, focusRange * 0.02)),
-          {
-            offset: new HeadingPitchRange(desiredHeading, desiredPitch, Math.max(120, focusRange)),
-            duration: 0.45,
-          }
-        );
+        const targetWorld = Cartesian3.fromDegrees(focusLon, focusLat, focusElev);
+        viewer.camera.flyToBoundingSphere(new BoundingSphere(targetWorld, 0), {
+          offset: new HeadingPitchRange(desiredHeading, desiredPitch, Math.max(100, focusRange)),
+          duration: 0.36,
+        });
       }
     });
     morphCompleteUnsubRef.current = removeListener;
 
-    const MORPH_SECONDS = 0.7;
+    const MORPH_SECONDS = 0.5;
     if (targetSceneMode === SceneMode.SCENE3D) {
       viewer.scene.morphTo3D(MORPH_SECONDS);
     } else if (targetSceneMode === SceneMode.SCENE2D) {
