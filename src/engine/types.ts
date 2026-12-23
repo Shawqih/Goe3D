@@ -30,6 +30,9 @@ export interface ImageryProviderConfig {
   attribution: string;
   license: string;
   maximumLevel: number;
+  /** Highest zoom level actually served by the remote tile server; above this CesiumJS smoothly overzooms. */
+  nativeMaxLevel?: number;
+  subdomains?: string[];
   isBuiltin?: boolean;
 }
 

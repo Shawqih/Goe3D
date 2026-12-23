@@ -45,7 +45,7 @@ import {
   copyTextSafe,
   downloadExportedFeatures,
   drawnFeaturesToExportFeatures,
-  geoJsonToExportFeatures,
+  geoJsonToExportFeaturesAsync,
   saveExportedFile,
   shareExportedFile,
   type ExportDeliveryResult,
@@ -1262,7 +1262,7 @@ export default function App() {
             if (!handle || !meta) return;
             try {
               const rawFc = handle.extractExportGeoJson();
-              const exportFeatures = geoJsonToExportFeatures(rawFc);
+              const exportFeatures = await geoJsonToExportFeaturesAsync(rawFc);
               if (exportFeatures.length === 0) {
                 showError(t.exportEmptySubLayers);
                 return;

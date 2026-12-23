@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  BoundingSphere,
   Cartesian2,
   Cartesian3,
   Cartographic,
@@ -9,10 +10,12 @@ import {
   EllipsoidGeodesic,
   GeographicProjection,
   HeightReference,
+  HeadingPitchRange,
   Ion,
   JulianDate,
   Math as CesiumMath,
   PolygonHierarchy,
+  SceneMode,
   ScreenSpaceEventHandler,
   ScreenSpaceEventType,
   Viewer,
@@ -183,6 +186,10 @@ export function CesiumViewport({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewerRef = useRef<Viewer | null>(null);
   const baseImageryLayerRef = useRef<ImageryLayer | null>(null);
+  const activeBasemapKeyRef = useRef<string>('');
+  const fadingBasemapRef = useRef<ImageryLayer | null>(null);
+  const basemapFadeRafRef = useRef<number | null>(null);
+  const morphCompleteUnsubRef = useRef<(() => void) | null>(null);
   const surveyDsRef = useRef<CustomDataSource | null>(null);
   const drawDsRef = useRef<CustomDataSource | null>(null);
   const draftDsRef = useRef<CustomDataSource | null>(null);
@@ -654,10 +661,15 @@ export function CesiumViewport({
     viewer.scene.globe.depthTestAgainstTerrain = true;
     viewer.scene.globe.enableLighting = false;
     viewer.scene.globe.maximumScreenSpaceError = 1.5;
+    viewer.scene.globe.tileCacheSize = 250;
     viewer.scene.globe.baseColor = Color.fromCssColorString('#0B111A');
     viewer.scene.backgroundColor = Color.fromCssColorString('#06080C');
-    // Allow deep close-up inspection down to Z20–Z22 (~1.5m above terrain)
-    viewer.scene.screenSpaceCameraController.minimumZoomDistance = 1.5;
+    // Allow deep close-up inspection down to Z20–Z22 (~1.5m above terrain) with smooth gesture inertia
+    const ctrl = viewer.scene.screenSpaceCameraController;
+    ctrl.minimumZoomDistance = 1.5;
+    ctrl.inertiaSpin = 0.88;
+    ctrl.inertiaTranslate = 0.88;
+    ctrl.inertiaZoom = 0.8;
 
     // Initial view: Swiss Alps (Matterhorn / Zermatt corridor)
     viewer.camera.setView({
@@ -688,8 +700,14 @@ export function CesiumViewport({
     // Apply initial imagery & terrain immediately on mount
     try {
       const initialImg = instantiateImageryProvider(activeImagery);
+      initialImg.errorEvent.addEventListener((err) => {
+        if (err && err.timesRetried < 2) {
+          err.retry = true;
+        }
+      });
       viewer.imageryLayers.removeAll(true);
       baseImageryLayerRef.current = viewer.imageryLayers.addImageryProvider(initialImg, 0);
+      activeBasemapKeyRef.current = `${activeImagery.id}|${activeImagery.url}|${activeImagery.maximumLevel}|${activeImagery.nativeMaxLevel ?? ''}`;
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Failed to load initial imagery provider.');
     }
@@ -1158,6 +1176,14 @@ export function CesiumViewport({
     emitTelemetry(null, null, null);
 
     return () => {
+      if (basemapFadeRafRef.current !== null) {
+        cancelAnimationFrame(basemapFadeRafRef.current);
+        basemapFadeRafRef.current = null;
+      }
+      if (morphCompleteUnsubRef.current) {
+        morphCompleteUnsubRef.current();
+        morphCompleteUnsubRef.current = null;
+      }
       removeCamListener();
       handler.destroy();
       canvas.removeEventListener('webglcontextlost', handleContextLost);
@@ -1209,16 +1235,66 @@ export function CesiumViewport({
     });
   }, [coordinatePoint]);
 
-  // Switch Imagery Basemap dynamically at index 0 while preserving draped map overlays
+  // Switch Imagery Basemap smoothly at index 0 with crossfade (no black flash) while preserving draped overlays
   useEffect(() => {
     const viewer = viewerRef.current;
     if (!viewer || viewer.isDestroyed()) return;
+    const nextKey = `${activeImagery.id}|${activeImagery.url}|${activeImagery.maximumLevel}|${activeImagery.nativeMaxLevel ?? ''}`;
+    if (activeBasemapKeyRef.current === nextKey && baseImageryLayerRef.current) {
+      return;
+    }
+
     try {
       const provider = instantiateImageryProvider(activeImagery);
-      if (baseImageryLayerRef.current && viewer.imageryLayers.contains(baseImageryLayerRef.current)) {
-        viewer.imageryLayers.remove(baseImageryLayerRef.current, true);
+      provider.errorEvent.addEventListener((err) => {
+        if (err && err.timesRetried < 2) {
+          err.retry = true;
+        }
+      });
+
+      if (basemapFadeRafRef.current !== null) {
+        cancelAnimationFrame(basemapFadeRafRef.current);
+        basemapFadeRafRef.current = null;
       }
-      baseImageryLayerRef.current = viewer.imageryLayers.addImageryProvider(provider, 0);
+      if (fadingBasemapRef.current && viewer.imageryLayers.contains(fadingBasemapRef.current)) {
+        viewer.imageryLayers.remove(fadingBasemapRef.current, true);
+        fadingBasemapRef.current = null;
+      }
+
+      const prevBase = baseImageryLayerRef.current;
+      // Place incoming layer right above previous base layer (index 1) so it fades in seamlessly without blanking the globe
+      const insertIdx = prevBase && viewer.imageryLayers.contains(prevBase) ? 1 : 0;
+      const nextLayer = viewer.imageryLayers.addImageryProvider(provider, insertIdx);
+      nextLayer.alpha = prevBase ? 0.01 : 1.0;
+      baseImageryLayerRef.current = nextLayer;
+      activeBasemapKeyRef.current = nextKey;
+
+      if (prevBase && viewer.imageryLayers.contains(prevBase)) {
+        fadingBasemapRef.current = prevBase;
+        const startTs = performance.now();
+        const durationMs = 420;
+        const tick = (now: number) => {
+          if (viewer.isDestroyed() || baseImageryLayerRef.current !== nextLayer) {
+            basemapFadeRafRef.current = null;
+            return;
+          }
+          const tNorm = Math.min(1, (now - startTs) / durationMs);
+          nextLayer.alpha = tNorm;
+          if (tNorm < 1) {
+            basemapFadeRafRef.current = requestAnimationFrame(tick);
+          } else {
+            basemapFadeRafRef.current = null;
+            if (fadingBasemapRef.current && viewer.imageryLayers.contains(fadingBasemapRef.current)) {
+              viewer.imageryLayers.remove(fadingBasemapRef.current, true);
+            }
+            fadingBasemapRef.current = null;
+            if (viewer.imageryLayers.contains(nextLayer)) {
+              viewer.imageryLayers.lowerToBottom(nextLayer);
+            }
+          }
+        };
+        basemapFadeRafRef.current = requestAnimationFrame(tick);
+      }
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Failed to load imagery provider.');
     }
@@ -1245,16 +1321,106 @@ export function CesiumViewport({
     };
   }, [activeTerrain, onError]);
 
-  // Seamless 2D / 3D / Columbus transitions
+  // Smooth, target-preserving 3D / 2.5D (Columbus View) / 2D transitions
   useEffect(() => {
     const viewer = viewerRef.current;
     if (!viewer || viewer.isDestroyed()) return;
-    if (projectionMode === '3D') {
-      viewer.scene.morphTo3D(1.0);
-    } else if (projectionMode === '2D') {
-      viewer.scene.morphTo2D(1.0);
+
+    const targetSceneMode =
+      projectionMode === '3D'
+        ? SceneMode.SCENE3D
+        : projectionMode === '2D'
+          ? SceneMode.SCENE2D
+          : SceneMode.COLUMBUS_VIEW;
+
+    if (viewer.scene.mode === targetSceneMode) return;
+
+    if (morphCompleteUnsubRef.current) {
+      morphCompleteUnsubRef.current();
+      morphCompleteUnsubRef.current = null;
+    }
+
+    // Cancel any running camera flight or in-progress morph so rapid taps never snap or stall
+    viewer.camera.cancelFlight();
+    if (viewer.scene.mode === SceneMode.MORPHING) {
+      viewer.scene.completeMorph();
+    }
+
+    // Capture exact ground target under viewport center, distance, heading, and pitch
+    const canvas = viewer.scene.canvas;
+    const centerPx = new Cartesian2(canvas.clientWidth * 0.5, canvas.clientHeight * 0.5);
+    const ray = viewer.camera.getPickRay(centerPx);
+    let centerCartesian = ray ? viewer.scene.globe.pick(ray, viewer.scene) : undefined;
+    if (!defined(centerCartesian)) {
+      centerCartesian = viewer.camera.pickEllipsoid(centerPx, Ellipsoid.WGS84);
+    }
+
+    let focusLon = 7.7491;
+    let focusLat = 46.0207;
+    let focusElev = 0;
+    let focusRange = Math.max(250, viewer.camera.positionCartographic?.height || 14500);
+    const prevHeading = viewer.camera.heading;
+    const prevPitch = viewer.camera.pitch;
+    const was2D = viewer.scene.mode === SceneMode.SCENE2D;
+
+    if (defined(centerCartesian)) {
+      const cCarto = Cartographic.fromCartesian(centerCartesian, Ellipsoid.WGS84);
+      focusLon = CesiumMath.toDegrees(cCarto.longitude);
+      focusLat = CesiumMath.toDegrees(cCarto.latitude);
+      focusElev = Number.isFinite(cCarto.height) ? cCarto.height : 0;
+      const dist = Cartesian3.distance(viewer.camera.positionWC, centerCartesian);
+      if (Number.isFinite(dist) && dist > 15) {
+        focusRange = dist;
+      }
+    } else if (viewer.camera.positionCartographic) {
+      focusLon = CesiumMath.toDegrees(viewer.camera.positionCartographic.longitude);
+      focusLat = CesiumMath.toDegrees(viewer.camera.positionCartographic.latitude);
+    }
+
+    const desiredPitch =
+      targetSceneMode === SceneMode.SCENE2D
+        ? CesiumMath.toRadians(-90)
+        : targetSceneMode === SceneMode.COLUMBUS_VIEW
+          ? CesiumMath.toRadians(was2D ? -42 : Math.max(-72, Math.min(-24, CesiumMath.toDegrees(prevPitch))))
+          : CesiumMath.toRadians(was2D ? -38 : Math.max(-80, Math.min(-20, CesiumMath.toDegrees(prevPitch))));
+
+    const desiredHeading = targetSceneMode === SceneMode.SCENE2D ? 0 : prevHeading;
+
+    const removeListener = viewer.scene.morphComplete.addEventListener(() => {
+      removeListener();
+      morphCompleteUnsubRef.current = null;
+      if (viewer.isDestroyed()) return;
+
+      const targetWorld = Cartesian3.fromDegrees(focusLon, focusLat, focusElev);
+      if (targetSceneMode === SceneMode.SCENE2D) {
+        viewer.camera.flyTo({
+          destination: Cartesian3.fromDegrees(focusLon, focusLat, Math.max(120, focusRange)),
+          orientation: {
+            heading: 0,
+            pitch: CesiumMath.toRadians(-90),
+            roll: 0,
+          },
+          duration: 0.35,
+        });
+      } else {
+        viewer.camera.flyToBoundingSphere(
+          new BoundingSphere(targetWorld, Math.max(15, focusRange * 0.02)),
+          {
+            offset: new HeadingPitchRange(desiredHeading, desiredPitch, Math.max(120, focusRange)),
+            duration: 0.45,
+          }
+        );
+      }
+    });
+    morphCompleteUnsubRef.current = removeListener;
+
+    const MORPH_SECONDS = 0.7;
+    if (targetSceneMode === SceneMode.SCENE3D) {
+      viewer.scene.morphTo3D(MORPH_SECONDS);
+    } else if (targetSceneMode === SceneMode.SCENE2D) {
+      viewer.scene.morphTo2D(MORPH_SECONDS);
     } else {
-      viewer.scene.morphToColumbusView(1.0);
+      viewer.scene.morphToColumbusView(MORPH_SECONDS);
     }
   }, [projectionMode]);
 

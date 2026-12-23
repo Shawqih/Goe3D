@@ -22,16 +22,65 @@ export const BUILTIN_IMAGERY_PROVIDERS: ImageryProviderConfig[] = [
     attribution: '© Esri, Maxar, Earthstar Geographics, and the GIS User Community',
     license: 'Esri Master License (Public Basemap)',
     maximumLevel: 19,
+    nativeMaxLevel: 19,
+    isBuiltin: true,
+  },
+  {
+    id: 'esri-world-street',
+    name: 'ESRI World Street Map',
+    kind: 'xyz',
+    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+    attribution: '© Esri, HERE, Garmin, OpenStreetMap contributors',
+    license: 'Esri Master License (Public Basemap)',
+    maximumLevel: 19,
+    nativeMaxLevel: 19,
+    isBuiltin: true,
+  },
+  {
+    id: 'esri-world-topo',
+    name: 'ESRI World Topo & Contours',
+    kind: 'xyz',
+    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
+    attribution: '© Esri, Airbus DS, USGS, NGA, NASA, CGIAR, N Robinson, NCEAS, NLS, OS',
+    license: 'Esri Master License (Public Basemap)',
+    maximumLevel: 19,
+    nativeMaxLevel: 19,
     isBuiltin: true,
   },
   {
     id: 'osm-standard',
     name: 'OpenStreetMap Standard',
     kind: 'osm',
-    url: 'https://tile.openstreetmap.org/',
+    url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+    subdomains: ['a', 'b', 'c'],
     attribution: '© OpenStreetMap contributors',
     license: 'ODbL 1.0',
     maximumLevel: 19,
+    nativeMaxLevel: 19,
+    isBuiltin: true,
+  },
+  {
+    id: 'opentopomap',
+    name: 'OpenTopoMap Contours',
+    kind: 'xyz',
+    url: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
+    subdomains: ['a', 'b', 'c'],
+    attribution: '© OpenStreetMap contributors, SRTM | Map style: © OpenTopoMap',
+    license: 'CC-BY-SA 3.0',
+    maximumLevel: 17,
+    nativeMaxLevel: 17,
+    isBuiltin: true,
+  },
+  {
+    id: 'carto-voyager',
+    name: 'CartoDB Voyager Streets',
+    kind: 'xyz',
+    url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png',
+    subdomains: ['a', 'b', 'c', 'd'],
+    attribution: '© OpenStreetMap contributors © CARTO',
+    license: 'CC-BY 3.0 / ODbL',
+    maximumLevel: 19,
+    nativeMaxLevel: 19,
     isBuiltin: true,
   },
   {
@@ -42,16 +91,7 @@ export const BUILTIN_IMAGERY_PROVIDERS: ImageryProviderConfig[] = [
     attribution: 'Sentinel-2 cloudless by EOX IT Services GmbH (contains modified Copernicus Sentinel data)',
     license: 'CC-BY 4.0',
     maximumLevel: 15,
-    isBuiltin: true,
-  },
-  {
-    id: 'opentopomap',
-    name: 'OpenTopoMap Contours',
-    kind: 'xyz',
-    url: 'https://tile.opentopomap.org/{z}/{x}/{y}.png',
-    attribution: '© OpenStreetMap contributors, SRTM | Map style: © OpenTopoMap',
-    license: 'CC-BY-SA 3.0',
-    maximumLevel: 17,
+    nativeMaxLevel: 15,
     isBuiltin: true,
   },
 ];
@@ -116,10 +156,25 @@ export function instantiateImageryProvider(config: ImageryProviderConfig): Image
     return createOfflineZipTileProvider(datasetId, config.attribution);
   }
 
+  // Clamp HTTP tile fetches to the server's real native maximum zoom so Z20-Z22 smoothly overzooms instead of 404ing
+  const fetchMaxLevel =
+    config.nativeMaxLevel !== undefined
+      ? Math.min(config.maximumLevel, config.nativeMaxLevel)
+      : config.maximumLevel;
+
   if (config.kind === 'osm') {
+    if (config.url.includes('{z}')) {
+      return new UrlTemplateImageryProvider({
+        url: config.url,
+        subdomains: config.subdomains,
+        maximumLevel: fetchMaxLevel,
+        credit: new Credit(config.attribution, true),
+        enablePickFeatures: false,
+      });
+    }
     return new OpenStreetMapImageryProvider({
       url: config.url,
-      maximumLevel: config.maximumLevel,
+      maximumLevel: fetchMaxLevel,
       credit: new Credit(config.attribution, true),
     });
   }
@@ -133,13 +188,16 @@ export function instantiateImageryProvider(config: ImageryProviderConfig): Image
         format: 'image/png',
       },
       credit: new Credit(config.attribution, true),
+      enablePickFeatures: false,
     });
   }
 
   return new UrlTemplateImageryProvider({
     url: config.url,
-    maximumLevel: config.maximumLevel,
+    subdomains: config.subdomains,
+    maximumLevel: fetchMaxLevel,
     credit: new Credit(config.attribution, true),
+    enablePickFeatures: false,
   });
 }
 
